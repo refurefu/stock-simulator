@@ -314,6 +314,7 @@ def create_default_account_data(display_name: str, pin: str = "") -> dict:
         "cash": INITIAL_CASH,
         "start_date": today_str,
         "end_date": end_str,
+        "favorites": [],
         "portfolio": {},
         "transactions": [],
         "history": [
@@ -329,6 +330,8 @@ def load_account_data(account_id: str) -> dict:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and "cash" in data:
+                if "favorites" not in data or not isinstance(data["favorites"], list):
+                    data["favorites"] = []
                 return data
         except Exception:
             pass
@@ -1103,12 +1106,32 @@ def main() -> None:
 
         with col_chart:
             st.subheader("1. 企業を選ぶ（東証の全上場企業 約4,000社対応）")
+
+            if "selected_stock_code" not in st.session_state:
+                st.session_state.selected_stock_code = "7203"
+            if "last_search_query" not in st.session_state:
+                st.session_state.last_search_query = ""
+
+            def _on_preset_change() -> None:
+                val = st.session_state.get("preset_stock_selector", "")
+                if ":" in val:
+                    st.session_state.selected_stock_code = val.split(":")[0].strip()
+
+            def _on_search_match_change() -> None:
+                val = st.session_state.get("search_match_selector", "")
+                if ":" in val:
+                    st.session_state.selected_stock_code = val.split(":")[0].strip()
+
             sel_c1, sel_c2 = st.columns([1.15, 1.05])
 
             with sel_c1:
                 preset_options = [f"{code} : {name}" for code, name in PRESET_STOCKS.items()]
-                selected_preset = st.selectbox("主要銘柄プリセットから選ぶ", options=preset_options)
-                preset_code = selected_preset.split(":")[0].strip()
+                st.selectbox(
+                    "主要銘柄プリセットから選ぶ",
+                    options=preset_options,
+                    key="preset_stock_selector",
+                    on_change=_on_preset_change,
+                )
 
             with sel_c2:
                 search_query = st.text_input(
@@ -1116,13 +1139,15 @@ def main() -> None:
                     placeholder="例: 任天堂、サンリオ、6981",
                 ).strip()
 
-            target_code = preset_code
             search_not_found = False
 
             if search_query:
+                is_new_query = search_query != st.session_state.last_search_query
                 # 4桁の証券コードが直接入力された場合
                 if re.fullmatch(r"[0-9A-Za-z]{4}", search_query):
-                    target_code = search_query.upper()
+                    if is_new_query:
+                        st.session_state.selected_stock_code = search_query.upper()
+                        st.session_state.last_search_query = search_query
                 else:
                     # 企業名（名称）で検索
                     with st.spinner(f"「{search_query}」で上場企業を検索中..."):
@@ -1131,12 +1156,59 @@ def main() -> None:
                     if not matched_stocks:
                         search_not_found = True
                     else:
+                        if is_new_query:
+                            st.session_state.selected_stock_code = matched_stocks[0][0]
+                            st.session_state.last_search_query = search_query
                         match_options = [f"{c} : {n}" for c, n in matched_stocks]
-                        selected_match = st.selectbox(
+                        st.selectbox(
                             f"🔍 「{search_query}」の検索結果（{len(matched_stocks)}件）から選択",
                             options=match_options,
+                            key="search_match_selector",
+                            on_change=_on_search_match_change,
                         )
-                        target_code = selected_match.split(":")[0].strip()
+            else:
+                st.session_state.last_search_query = ""
+
+            target_code = st.session_state.selected_stock_code
+
+            # ⭐ お気に入り（ウォッチリスト）クイック切替バー
+            favorites: list[str] = data.get("favorites", [])
+            if not favorites:
+                st.caption("⭐ お気に入り未登録：気になる企業のチャート右上にある「☆ お気に入り登録」を押すと、ここに登録されてワンクリックで切り替えられます。")
+            else:
+                st.markdown("**⭐ お気に入り（ワンクリック切替）**")
+                for row_start in range(0, len(favorites), 4):
+                    chunk = favorites[row_start : row_start + 4]
+                    fav_cols = st.columns(4)
+                    for idx, f_code in enumerate(chunk):
+                        f_name = resolve_japanese_company_name(f_code)
+                        short_name = f_name if len(f_name) <= 10 else f_name[:9] + "…"
+                        is_current = f_code == target_code
+                        with fav_cols[idx]:
+                            if st.button(
+                                f"⭐ {short_name}",
+                                key=f"fav_quick_btn_{f_code}",
+                                type="primary" if is_current else "secondary",
+                                use_container_width=True,
+                                help=f"{f_code} : {f_name}",
+                            ):
+                                st.session_state.selected_stock_code = f_code
+                                st.rerun()
+
+                with st.expander(f"📋 お気に入り銘柄の最新株価を一覧比較する（{len(favorites)}社）"):
+                    fav_prices = fetch_latest_prices_batch(tuple(sorted(favorites)))
+                    fav_rows = []
+                    for f_code in favorites:
+                        f_name = resolve_japanese_company_name(f_code)
+                        p_val = fav_prices.get(f_code)
+                        fav_rows.append(
+                            {
+                                "証券コード": f_code,
+                                "企業名": f_name,
+                                "現在株価": f"¥{p_val:,.1f}" if p_val is not None else "取得中",
+                            }
+                        )
+                    st.dataframe(pd.DataFrame(fav_rows), use_container_width=True, hide_index=True)
 
             period_map = {
                 "3ヶ月（日足）": ("3mo", "1d"),
@@ -1167,7 +1239,23 @@ def main() -> None:
                     diff_val = stock_res["diff"]
                     diff_pct = stock_res["diff_pct"]
 
-                    st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
+                    title_c1, title_c2 = st.columns([3.0, 1.2])
+                    with title_c1:
+                        st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
+                    with title_c2:
+                        is_fav = stock_res["code"] in favorites
+                        fav_btn_label = "★ お気に入り解除" if is_fav else "☆ お気に入り登録"
+                        if st.button(fav_btn_label, key=f"fav_toggle_{stock_res['code']}", use_container_width=True):
+                            if is_fav:
+                                favorites.remove(stock_res["code"])
+                                st.toast(f"{disp_name} をお気に入りから解除しました", icon="☆")
+                            else:
+                                favorites.append(stock_res["code"])
+                                st.toast(f"{disp_name} をお気に入りに登録しました！", icon="⭐")
+                            data["favorites"] = favorites
+                            save_account_data(st.session_state.current_account_id, data)
+                            st.rerun()
+
                     p1, p2, p3, p4 = st.columns(4)
                     p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
                     p2.metric("始値", f"¥{stock_res['open']:,.1f}")
