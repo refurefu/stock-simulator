@@ -1,7 +1,8 @@
 """
 授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
 - 東証の全上場企業（約4,000社）の実際の株価（約15〜20分遅れ）とチャートに自動連動
-- 日本語企業名の自動取得（主要銘柄辞書 + Yahoo!ファイナンス日本版連携）
+- 企業名（名称）検索 ＆ 4桁証券コード検索 ＆ 主要銘柄プリセットに対応
+- ワンクリック「最新株価に更新」ボタン搭載
 - 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
 - 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
 - 生徒・班ごとのデータ自動保存 ＆ JSONバックアップ復元 ＆ 提出用CSV出力
@@ -9,6 +10,7 @@
 
 import json
 import re
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -65,7 +67,7 @@ PRESET_STOCKS = {
     "9501": "東京電力HD",
 }
 
-# 4桁コード直接入力時にも即座に日本語名を表示するための拡張辞書
+# 企業名検索・コード直接入力時に即座に日本語名を表示するための拡張辞書
 JP_STOCK_NAMES = {
     **PRESET_STOCKS,
     "7201": "日産自動車",
@@ -101,12 +103,16 @@ JP_STOCK_NAMES = {
     "7832": "バンダイナムコHD",
     "9602": "東宝",
     "4751": "サイバーエージェント",
+    "8136": "サンリオ",
+    "7936": "アシックス",
     "7532": "パン・パシフィックHD（ドンキ）",
     "3099": "三越伊勢丹HD",
     "9843": "ニトリHD",
-    "7453": "良品計画",
+    "7453": "良品計画（無印良品）",
     "3092": "ZOZO",
-    "7550": "ゼンショーHD",
+    "7550": "ゼンショーHD（すき家）",
+    "9861": "吉野家ホールディングス",
+    "3563": "FOOD & LIFE COMPANIES（スシロー）",
     "2503": "キリンHD",
     "4911": "資生堂",
     "2914": "日本たばこ産業（JT）",
@@ -146,16 +152,15 @@ JP_STOCK_NAMES = {
 
 
 # ==============================================================================
-# 企業名取得・データ永続化ヘルパー
+# 企業名取得・名称検索・データ永続化ヘルパー
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def resolve_japanese_company_name(code: str) -> str:
     """4桁証券コードから東証上場企業の日本語名称を取得する"""
-    clean_code = code.strip().replace(".T", "")
+    clean_code = code.strip().upper().replace(".T", "")
     if clean_code in JP_STOCK_NAMES:
         return JP_STOCK_NAMES[clean_code]
 
-    # Yahoo!ファイナンス日本版のページタイトルから日本語社名を抽出
     try:
         url = f"https://finance.yahoo.co.jp/quote/{clean_code}.T"
         req = urllib.request.Request(
@@ -167,7 +172,6 @@ def resolve_japanese_company_name(code: str) -> str:
         match = re.search(r"<title>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
         if match:
             title_text = match.group(1).strip()
-            # 例: "トヨタ自動車(株)【7203】：株価・株式情報 - Yahoo!ファイナンス"
             name_part = re.split(r"【|\[|：", title_text)[0].strip()
             name_part = name_part.replace("(株)", "").replace("（株）", "").strip()
             if name_part and "Yahoo" not in name_part and "見つかりません" not in name_part:
@@ -176,6 +180,49 @@ def resolve_japanese_company_name(code: str) -> str:
         pass
 
     return f"東証銘柄 ({clean_code})"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def search_japanese_stocks(query: str) -> list[tuple[str, str]]:
+    """企業名（一部でも可）から東証の上場企業を検索し、(証券コード, 企業名) のリストを返す"""
+    q = query.strip()
+    if not q:
+        return []
+
+    results: list[tuple[str, str]] = []
+    seen_codes: set[str] = set()
+    q_lower = q.lower()
+
+    # 1. 内蔵の主要企業辞書から部分一致で高速検索
+    for code, name in JP_STOCK_NAMES.items():
+        if q_lower in name.lower() or q_lower == code.lower():
+            results.append((code, name))
+            seen_codes.add(code)
+
+    # 2. Yahoo!ファイナンス日本版の検索結果から東証上場銘柄を補完検索
+    try:
+        encoded_q = urllib.parse.quote(q)
+        url = f"https://finance.yahoo.co.jp/search/?query={encoded_q}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        found_codes = re.findall(r"/quote/([0-9A-Za-z]{4})\.T", html)
+        for raw_c in found_codes:
+            c = raw_c.upper()
+            if c not in seen_codes:
+                seen_codes.add(c)
+                comp_name = resolve_japanese_company_name(c)
+                results.append((c, comp_name))
+                if len(results) >= 12:
+                    break
+    except Exception:
+        pass
+
+    return results
 
 
 def ensure_data_dir() -> None:
@@ -250,7 +297,7 @@ def delete_account_data(account_id: str) -> None:
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> dict:
     """東証銘柄(.T)の最新株価と過去の価格履歴を取得する"""
-    clean_code = code.strip().replace(".T", "")
+    clean_code = code.strip().upper().replace(".T", "")
     ticker_symbol = f"{clean_code}.T"
     company_name = resolve_japanese_company_name(clean_code)
 
@@ -258,7 +305,6 @@ def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> di
         ticker = yf.Ticker(ticker_symbol)
         df = ticker.history(period=period, interval=interval, auto_adjust=False)
 
-        # 休日や夜間など1日足が空の場合は5日足にフォールバック
         if df is None or df.empty:
             df = ticker.history(period="5d", interval="1d", auto_adjust=False)
 
@@ -321,7 +367,6 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
 
     fig = go.Figure()
 
-    # ローソク足（日本市場に合わせて上昇＝緑/赤、ここでは視認性の高い緑上昇・赤下落）
     fig.add_trace(
         go.Candlestick(
             x=x_labels,
@@ -335,7 +380,6 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
         )
     )
 
-    # 5日移動平均線
     fig.add_trace(
         go.Scatter(
             x=x_labels,
@@ -346,7 +390,6 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
         )
     )
 
-    # 20日移動平均線
     fig.add_trace(
         go.Scatter(
             x=x_labels,
@@ -587,7 +630,7 @@ def main() -> None:
         return
 
     # --------------------------------------------------------------------------
-    # 保有銘柄の最新株価評価 ＆ 上部ダッシュボード
+    # タイトルバー ＆ ワンクリック最新株価更新ボタン
     # --------------------------------------------------------------------------
     head_col1, head_col2 = st.columns([3.2, 1.0])
     with head_col1:
@@ -607,6 +650,9 @@ def main() -> None:
             st.toast("最新の現実株価に更新しました！", icon="🔄")
             st.rerun()
 
+    # --------------------------------------------------------------------------
+    # 保有銘柄の最新株価評価 ＆ 上部ダッシュボード
+    # --------------------------------------------------------------------------
     portfolio: dict = data.get("portfolio", {})
     held_codes = tuple(sorted([c for c, pos in portfolio.items() if pos.get("shares", 0) > 0]))
     latest_prices = fetch_latest_prices_batch(held_codes) if held_codes else {}
@@ -644,7 +690,6 @@ def main() -> None:
         save_account_data(st.session_state.current_account_id, data)
 
     # 期間チェック
-    start_date_obj = date.fromisoformat(data["start_date"])
     end_date_obj = date.fromisoformat(data["end_date"])
     today_obj = date.today()
     remaining_days = (end_date_obj - today_obj).days
@@ -682,7 +727,7 @@ def main() -> None:
 
         with col_chart:
             st.subheader("1. 企業を選ぶ（東証の全上場企業 約4,000社対応）")
-            sel_c1, sel_c2 = st.columns([1.2, 1.0])
+            sel_c1, sel_c2 = st.columns([1.15, 1.05])
 
             with sel_c1:
                 preset_options = [f"{code} : {name}" for code, name in PRESET_STOCKS.items()]
@@ -690,13 +735,32 @@ def main() -> None:
                 preset_code = selected_preset.split(":")[0].strip()
 
             with sel_c2:
-                custom_code = st.text_input(
-                    "または証券コード（4桁）を直接入力",
-                    placeholder="例: 6981（村田製作所）",
-                    max_chars=5,
+                search_query = st.text_input(
+                    "企業名 または 証券コード（4桁）で検索",
+                    placeholder="例: 任天堂、サンリオ、6981",
                 ).strip()
 
-            target_code = custom_code if custom_code else preset_code
+            target_code = preset_code
+            search_not_found = False
+
+            if search_query:
+                # 4桁の証券コードが直接入力された場合
+                if re.fullmatch(r"[0-9A-Za-z]{4}", search_query):
+                    target_code = search_query.upper()
+                else:
+                    # 企業名（名称）で検索
+                    with st.spinner(f"「{search_query}」で上場企業を検索中..."):
+                        matched_stocks = search_japanese_stocks(search_query)
+
+                    if not matched_stocks:
+                        search_not_found = True
+                    else:
+                        match_options = [f"{c} : {n}" for c, n in matched_stocks]
+                        selected_match = st.selectbox(
+                            f"🔍 「{search_query}」の検索結果（{len(matched_stocks)}件）から選択",
+                            options=match_options,
+                        )
+                        target_code = selected_match.split(":")[0].strip()
 
             period_map = {
                 "3ヶ月（日足）": ("3mo", "1d"),
@@ -712,26 +776,30 @@ def main() -> None:
             )
             period_val, interval_val = period_map[period_label]
 
-            with st.spinner(f"証券コード {target_code} の最新株価を取得中..."):
-                stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
-
-            if not stock_res.get("ok"):
-                st.error(stock_res.get("error", "株価を取得できませんでした。"))
+            if search_not_found:
+                st.warning(f"「{search_query}」に一致する東証上場企業が見つかりませんでした。別の企業名か、4桁の証券コードを入力してください。")
+                stock_res = {"ok": False}
             else:
-                disp_name = stock_res["name"]
-                cur_price = stock_res["price"]
-                diff_val = stock_res["diff"]
-                diff_pct = stock_res["diff_pct"]
+                with st.spinner(f"証券コード {target_code} の最新株価を取得中..."):
+                    stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
 
-                st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
-                p1, p2, p3, p4 = st.columns(4)
-                p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
-                p2.metric("始値", f"¥{stock_res['open']:,.1f}")
-                p3.metric("高値", f"¥{stock_res['high']:,.1f}")
-                p4.metric("安値", f"¥{stock_res['low']:,.1f}")
+                if not stock_res.get("ok"):
+                    st.error(stock_res.get("error", "株価を取得できませんでした。"))
+                else:
+                    disp_name = stock_res["name"]
+                    cur_price = stock_res["price"]
+                    diff_val = stock_res["diff"]
+                    diff_pct = stock_res["diff_pct"]
 
-                fig = build_candlestick_chart(stock_res["df"], f"{disp_name}（{stock_res['code']}）株価チャート")
-                st.plotly_chart(fig, use_container_width=True)
+                    st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
+                    p1, p2, p3, p4 = st.columns(4)
+                    p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
+                    p2.metric("始値", f"¥{stock_res['open']:,.1f}")
+                    p3.metric("高値", f"¥{stock_res['high']:,.1f}")
+                    p4.metric("安値", f"¥{stock_res['low']:,.1f}")
+
+                    fig = build_candlestick_chart(stock_res["df"], f"{disp_name}（{stock_res['code']}）株価チャート")
+                    st.plotly_chart(fig, use_container_width=True)
 
         with col_order:
             st.subheader("2. 売買注文を出す")
@@ -877,7 +945,6 @@ def main() -> None:
 
         tx_list = data.get("transactions", [])
 
-        # Excel文字化け防止用のUTF-8 BOM付きCSVを生成
         summary_lines = [
             f"クラス・班名,{data['display_name']}",
             f"運用期間,{data['start_date']} ～ {data['end_date']}",
