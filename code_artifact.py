@@ -1248,7 +1248,7 @@ def main() -> None:
                         if st.button(fav_btn_label, key=f"fav_toggle_{stock_res['code']}", use_container_width=True):
                             if is_fav:
                                 favorites.remove(stock_res["code"])
-                                st.toast(f"{disp_name} をお気に入りから解除しました", icon="☆")
+                                st.toast(f"{disp_name} をお気に入りから解除しました", icon="🔖")
                             else:
                                 favorites.append(stock_res["code"])
                                 st.toast(f"{disp_name} をお気に入りに登録しました！", icon="⭐")
