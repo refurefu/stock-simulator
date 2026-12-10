@@ -315,6 +315,12 @@ def save_account_data(account_id: str, data: dict):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def delete_account_data(account_id: str):
+    path = get_account_path(account_id)
+    if path.exists():
+        path.unlink()
+
+
 def update_asset_history(data: dict, total_asset: int, stock_value: int):
     today_str = date.today().isoformat()
     entry = {
@@ -482,11 +488,29 @@ def main():
             st.toast("株価データを最新化しました！", icon="✅")
             st.rerun()
 
-        with st.expander("⚠️ データ初期化（リセット）"):
+        with st.expander("⚠️ データ初期化・班の削除"):
             st.caption("初期資金500万円・取引履歴ゼロの状態に戻します。")
             if st.button("この班のデータをリセット", type="secondary", use_container_width=True):
                 fresh = create_default_account_data(data["display_name"])
                 save_account_data(st.session_state.current_account_id, fresh)
+                st.rerun()
+
+            st.markdown("---")
+            st.caption("間違えて作成した班や不要になった班をリストから完全に削除します。")
+            confirm_delete = st.checkbox(
+                f"「{data['display_name']}」を完全に削除する",
+                key=f"confirm_del_{st.session_state.current_account_id}",
+            )
+            if st.button(
+                "🗑️ この班を削除する",
+                type="primary",
+                disabled=not confirm_delete,
+                use_container_width=True,
+            ):
+                delete_account_data(st.session_state.current_account_id)
+                remaining_accounts = list_existing_accounts()
+                st.session_state.current_account_id = remaining_accounts[0]
+                st.toast("班を削除しました。", icon="🗑️")
                 st.rerun()
 
     # --------------------------------------------------------------------------
