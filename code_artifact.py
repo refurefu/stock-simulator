@@ -443,6 +443,164 @@ def build_asset_history_chart(history: list[dict], initial_cash: int) -> go.Figu
     return fig
 
 
+def compute_class_ranking() -> pd.DataFrame:
+    """全班の最新株価に基づく総資産・損益率を計算し、順位付きDataFrameを返す"""
+    account_ids = list_existing_accounts()
+    accounts_data: list[dict] = []
+    all_codes: set[str] = set()
+
+    for acc_id in account_ids:
+        acc_data = load_account_data(acc_id)
+        accounts_data.append(acc_data)
+        for code, pos in acc_data.get("portfolio", {}).items():
+            if pos.get("shares", 0) > 0:
+                all_codes.add(code)
+
+    latest_prices = fetch_latest_prices_batch(tuple(sorted(all_codes))) if all_codes else {}
+
+    records = []
+    for acc_data in accounts_data:
+        cash_val = float(acc_data.get("cash", INITIAL_CASH))
+        init_val = float(acc_data.get("initial_cash", INITIAL_CASH))
+        port = acc_data.get("portfolio", {})
+
+        stock_val = 0.0
+        held_cnt = 0
+        for code, pos in port.items():
+            shares = int(pos.get("shares", 0))
+            if shares > 0:
+                cur_p = float(latest_prices.get(code, pos.get("avg_price", 0.0)))
+                stock_val += cur_p * shares
+                held_cnt += 1
+
+        total_val = cash_val + stock_val
+        pl_val = total_val - init_val
+        pl_pct = (pl_val / init_val * 100.0) if init_val > 0 else 0.0
+        tx_cnt = len(acc_data.get("transactions", []))
+
+        records.append(
+            {
+                "display_name": acc_data.get("display_name", "名称未設定"),
+                "total_asset": round(total_val),
+                "cash": round(cash_val),
+                "stock_value": round(stock_val),
+                "profit_loss": round(pl_val),
+                "profit_rate": pl_pct,
+                "holdings_count": held_cnt,
+                "tx_count": tx_cnt,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(records)
+    df = df.sort_values(by=["total_asset", "tx_count"], ascending=[False, False]).reset_index(drop=True)
+    df["rank_num"] = df["total_asset"].rank(ascending=False, method="min").astype(int)
+    return df
+
+
+def build_ranking_bar_chart(rank_df: pd.DataFrame) -> go.Figure:
+    """全班の総資産を比較する横棒グラフを作成する"""
+    plot_df = rank_df.iloc[::-1].copy()
+    colors = [
+        "#10b981" if pl > 0 else ("#ef4444" if pl < 0 else "#3b82f6")
+        for pl in plot_df["profit_loss"]
+    ]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=plot_df["total_asset"],
+            y=plot_df["display_name"],
+            orientation="h",
+            marker_color=colors,
+            text=[f"¥{v:,} ({r:+.2f}%)" for v, r in zip(plot_df["total_asset"], plot_df["profit_rate"])],
+            textposition="auto",
+        )
+    )
+    fig.add_vline(
+        x=INITIAL_CASH,
+        line_dash="dash",
+        line_color="#64748b",
+        annotation_text="初期資金 (500万円)",
+        annotation_position="top right",
+    )
+    chart_height = max(280, len(plot_df) * 48 + 90)
+    fig.update_layout(
+        title="クラス内 総資産比較グラフ",
+        height=chart_height,
+        margin=dict(l=10, r=20, t=45, b=10),
+        xaxis=dict(tickformat=",", title="総資産 (円)"),
+        yaxis=dict(title=""),
+    )
+    return fig
+
+
+def render_ranking_section(current_display_name: str = "") -> None:
+    """クラス内ランキングUIを描画する"""
+    r_head1, r_head2 = st.columns([3.0, 1.0])
+    with r_head1:
+        st.subheader("🏆 クラス内 運用成績ランキング")
+        st.caption("全班の最新現実株価をもとに総資産をリアルタイム集計しています（※保有銘柄の中身は非公開です）。")
+    with r_head2:
+        if st.button("🔄 ランキングを最新化", key="refresh_ranking_btn", use_container_width=True):
+            fetch_stock_data.clear()
+            fetch_latest_prices_batch.clear()
+            st.toast("最新株価でランキングを再集計しました！", icon="🏆")
+            st.rerun()
+
+    with st.spinner("全班の最新資産を集計中..."):
+        rank_df = compute_class_ranking()
+
+    if rank_df.empty:
+        st.info("まだ班のデータがありません。")
+        return
+
+    # 上位3班の表彰台カード
+    top_n = min(3, len(rank_df))
+    medals = ["🥇 1位", "🥈 2位", "🥉 3位"]
+    podium_cols = st.columns(top_n)
+    for idx in range(top_n):
+        row = rank_df.iloc[idx]
+        medal_label = medals[row["rank_num"] - 1] if row["rank_num"] <= 3 else f"{row['rank_num']}位"
+        with podium_cols[idx]:
+            st.metric(
+                label=f"{medal_label}：{row['display_name']}",
+                value=f"¥{row['total_asset']:,}",
+                delta=f"{row['profit_loss']:+,}円 ({row['profit_rate']:+.2f}%)",
+            )
+
+    st.divider()
+
+    # 順位一覧テーブル
+    display_rows = []
+    for _, row in rank_df.iterrows():
+        r_num = int(row["rank_num"])
+        rank_str = "🥇 1位" if r_num == 1 else ("🥈 2位" if r_num == 2 else ("🥉 3位" if r_num == 3 else f"{r_num}位"))
+        name_label = (
+            f"👉 {row['display_name']}（自班）"
+            if current_display_name and row["display_name"] == current_display_name
+            else row["display_name"]
+        )
+        display_rows.append(
+            {
+                "順位": rank_str,
+                "クラス・班名": name_label,
+                "総資産": f"¥{row['total_asset']:,}",
+                "通算損益": f"{row['profit_loss']:+,}円",
+                "通算損益率": f"{row['profit_rate']:+.2f}%",
+                "保有銘柄数": f"{int(row['holdings_count'])}銘柄",
+                "取引回数": f"{int(row['tx_count'])}回",
+            }
+        )
+
+    st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
+
+    # 比較棒グラフ
+    if len(rank_df) >= 2:
+        st.plotly_chart(build_ranking_bar_chart(rank_df), use_container_width=True)
+
+
 # ==============================================================================
 # メインアプリケーション
 # ==============================================================================
@@ -627,17 +785,17 @@ def main() -> None:
                         st.rerun()
                     else:
                         st.error("暗証番号が違います。正しい数字4桁を入力してください。")
+        st.divider()
+        with st.expander("🏆 クラス内ランキングを表示する（黒板・プロジェクター投影用）"):
+            render_ranking_section()
         return
 
     # --------------------------------------------------------------------------
-    # タイトルバー ＆ ワンクリック最新株価更新ボタン
+    # メイン4タブ
     # --------------------------------------------------------------------------
-    head_col1, head_col2 = st.columns([3.2, 1.0])
-    with head_col1:
-        st.title(f"📈 授業用 株式投資シミュレーター（{data['display_name']}）")
-        st.caption(
-            f"東証上場企業の実際の株価（約15〜20分遅れ）とチャートに自動連動しています。（取得時刻: {datetime.now().strftime('%H:%M:%S')}）"
-        )
+    tab_trade, tab_portfolio, tab_history, tab_ranking = st.tabs(
+        ["📊 現実チャート・株式売買", "💼 ポートフォリオ・資産推移", "📝 取引履歴・提出用CSV", "🏆 クラス内ランキング"]
+    )
     with head_col2:
         st.write("")
         if st.button(
@@ -991,6 +1149,12 @@ def main() -> None:
                 }
             )
             st.dataframe(tx_df, use_container_width=True, hide_index=True)
+
+    # ==========================================================================
+    # タブ4：クラス内ランキング
+    # ==========================================================================
+    with tab_ranking:
+        render_ranking_section(current_display_name=data["display_name"])
 
 
 if __name__ == "__main__":
