@@ -6,6 +6,7 @@
 - 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
 - 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・暗証番号確認）搭載
+- 日本標準時（JST / UTC+9）完全対応版
 """
 import io
 import json
@@ -13,7 +14,7 @@ import re
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -31,10 +32,22 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+JST = timezone(timedelta(hours=9))
 INITIAL_CASH = 5_000_000
 DEFAULT_DAYS = 90
 DATA_DIR = Path("sim_data")
 TEACHER_CONFIG_PATH = DATA_DIR / "_teacher_config.json"
+
+
+def now_jst() -> datetime:
+    """日本標準時（JST）の現在日時を返す"""
+    return datetime.now(JST)
+
+
+def today_jst() -> date:
+    """日本標準時（JST）の今日の日付を返す"""
+    return now_jst().date()
+
 
 # チャート右上のツールバーをシンプルにし、誤操作を防ぐ設定
 PLOTLY_CONFIG = {
@@ -309,8 +322,9 @@ def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
 
 
 def create_default_account_data(display_name: str, pin: str = "") -> dict:
-    today_str = date.today().isoformat()
-    end_str = (date.today() + timedelta(days=DEFAULT_DAYS)).isoformat()
+    today_d = today_jst()
+    today_str = today_d.isoformat()
+    end_str = (today_d + timedelta(days=DEFAULT_DAYS)).isoformat()
     return {
         "display_name": display_name,
         "pin": pin,
@@ -752,7 +766,7 @@ def main() -> None:
             st.download_button(
                 label="📥 今日のデータを保存 (JSON)",
                 data=json_str.encode("utf-8"),
-                file_name=f"stock_sim_{st.session_state.current_account_id}_{date.today().isoformat()}.json",
+                file_name=f"stock_sim_{st.session_state.current_account_id}_{today_jst().isoformat()}.json",
                 mime="application/json",
                 use_container_width=True,
             )
@@ -884,7 +898,7 @@ def main() -> None:
                 st.download_button(
                     label=f"📦 全班一括バックアップ (ZIP / {group_cnt}班)",
                     data=zip_bytes,
-                    file_name=f"class_all_groups_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.zip",
+                    file_name=f"class_all_groups_backup_{now_jst().strftime('%Y%m%d_%H%M')}.zip",
                     mime="application/zip",
                     type="primary",
                     use_container_width=True,
@@ -923,7 +937,7 @@ def main() -> None:
                     st.download_button(
                         label="📊 全班の成績一覧CSVを出力",
                         data=all_csv_bytes,
-                        file_name=f"クラス全員成績一覧_{date.today().isoformat()}.csv",
+                        file_name=f"クラス全員成績一覧_{today_jst().isoformat()}.csv",
                         mime="text/csv",
                         use_container_width=True,
                     )
@@ -1026,7 +1040,7 @@ def main() -> None:
         st.title("📈 授業用 株式投資シミュレーター（現実株価連動版）")
         st.caption(
             f"現在の選択中アカウント：**{data['display_name']}** ｜ 初期資金：500万円 ｜ "
-            f"東証の実際の株価（約15〜20分遅れ）連動 ｜ 取得時刻：{datetime.now().strftime('%H:%M:%S')}"
+            f"東証の実際の株価（約15〜20分遅れ）連動 ｜ 取得時刻：{now_jst().strftime('%H:%M:%S')}（日本時間）"
         )
     with head_col2:
         st.write("")
@@ -1060,8 +1074,9 @@ def main() -> None:
     profit_loss = total_asset - initial_cash
     profit_rate = (profit_loss / initial_cash * 100.0) if initial_cash > 0 else 0.0
 
-    # 本日の資産評価スナップショットを自動記録
-    today_str = date.today().isoformat()
+    # 本日の資産評価スナップショットを自動記録（日本時間ベース）
+    today_obj = today_jst()
+    today_str = today_obj.isoformat()
     history = data.get("history", [])
     snapshot = {
         "date": today_str,
@@ -1079,9 +1094,8 @@ def main() -> None:
         data["history"] = history
         save_account_data(st.session_state.current_account_id, data)
 
-    # 期間チェック
+    # 期間チェック（日本時間ベース）
     end_date_obj = date.fromisoformat(data["end_date"])
-    today_obj = date.today()
     remaining_days = (end_date_obj - today_obj).days
     is_expired = remaining_days < 0
 
@@ -1318,7 +1332,7 @@ def main() -> None:
                 btn_label = "買い注文を確定する" if is_buy else "売り注文を確定する"
 
                 if st.button(btn_label, type="primary", disabled=btn_disabled, use_container_width=True):
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    now_str = now_jst().strftime("%Y-%m-%d %H:%M")
                     if is_buy:
                         if est_total > cash:
                             st.error("現金残高が不足しています。")
@@ -1479,7 +1493,7 @@ def main() -> None:
                 if quick_sell_shares > owned_s:
                     st.error("保有株数を超えています。")
                 else:
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    now_str = now_jst().strftime("%Y-%m-%d %H:%M")
                     data["cash"] = cash + quick_est_total
                     rem_s = owned_s - int(quick_sell_shares)
                     if rem_s == 0:
@@ -1534,7 +1548,7 @@ def main() -> None:
         st.download_button(
             label="📥 提出用CSVをダウンロード",
             data=csv_bytes,
-            file_name=f"投資シミュレーション提出_{st.session_state.current_account_id}_{date.today().isoformat()}.csv",
+            file_name=f"投資シミュレーション提出_{st.session_state.current_account_id}_{today_jst().isoformat()}.csv",
             mime="text/csv",
             type="primary",
         )
