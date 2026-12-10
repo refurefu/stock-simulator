@@ -1289,6 +1289,7 @@ def main() -> None:
             st.info("現在保有している銘柄はありません。「現実チャート・株式売買」タブから購入してみましょう。")
         else:
             rows = []
+            held_info_map: dict[str, dict] = {}
             for code in held_codes:
                 pos = portfolio[code]
                 shares = int(pos["shares"])
@@ -1299,6 +1300,15 @@ def main() -> None:
                 pl = eval_val - cost_val
                 pl_pct = (pl / cost_val * 100.0) if cost_val > 0 else 0.0
                 name_str = pos.get("name") or resolve_japanese_company_name(code)
+                held_info_map[code] = {
+                    "name": name_str,
+                    "shares": shares,
+                    "avg_p": avg_p,
+                    "cur_p": cur_p,
+                    "eval_val": eval_val,
+                    "pl": pl,
+                    "pl_pct": pl_pct,
+                }
                 rows.append(
                     {
                         "証券コード": code,
@@ -1311,6 +1321,84 @@ def main() -> None:
                     }
                 )
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("⚡ 保有銘柄のクイック売却")
+            st.caption("保有中の銘柄を選んで、この画面からそのまま利益確定・損切り（売却）ができます。")
+
+            sell_options = [
+                f"{c} : {held_info_map[c]['name']}（保有 {held_info_map[c]['shares']:,}株｜損益 {held_info_map[c]['pl']:+,.0f}円）"
+                for c in held_codes
+            ]
+            selected_sell_opt = st.selectbox(
+                "売却する保有銘柄を選択",
+                options=sell_options,
+                key="portfolio_quick_sell_select",
+            )
+            sell_code = selected_sell_opt.split(":")[0].strip()
+            sell_info = held_info_map[sell_code]
+            owned_s = sell_info["shares"]
+            cur_sell_p = sell_info["cur_p"]
+
+            q_col1, q_col2, q_col3 = st.columns([1.2, 1.0, 1.3])
+            with q_col1:
+                st.metric(
+                    label=f"現在株価（取得単価: ¥{sell_info['avg_p']:,.1f}）",
+                    value=f"¥{cur_sell_p:,.1f}",
+                    delta=f"含み損益 {sell_info['pl']:+,.0f}円 ({sell_info['pl_pct']:+.2f}%)",
+                )
+            with q_col2:
+                quick_sell_shares = st.number_input(
+                    f"売却株数（最大 {owned_s:,}株）",
+                    min_value=1,
+                    max_value=max(1, owned_s),
+                    value=owned_s,
+                    step=1,
+                    key=f"portfolio_quick_sell_shares_{sell_code}",
+                )
+            with q_col3:
+                quick_est_total = cur_sell_p * quick_sell_shares
+                st.metric("売却予定金額（手数料無料）", f"¥{round(quick_est_total):,}")
+
+            quick_sell_memo = st.text_input(
+                "売却理由メモ（振り返り・提出用）",
+                placeholder="例: 目標の利益に達したため利益確定 / 下落が続いたため損切り",
+                key=f"portfolio_quick_sell_memo_{sell_code}",
+            )
+
+            if st.button(
+                f"💰 {sell_info['name']} を {quick_sell_shares:,}株 売却する",
+                type="primary",
+                disabled=is_expired or (owned_s <= 0),
+                use_container_width=True,
+                key="portfolio_quick_sell_submit",
+            ):
+                if quick_sell_shares > owned_s:
+                    st.error("保有株数を超えています。")
+                else:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    data["cash"] = cash + quick_est_total
+                    rem_s = owned_s - int(quick_sell_shares)
+                    if rem_s == 0:
+                        portfolio.pop(sell_code, None)
+                    else:
+                        portfolio[sell_code]["shares"] = rem_s
+                    data["portfolio"] = portfolio
+                    data["transactions"].append(
+                        {
+                            "datetime": now_str,
+                            "type": "売却",
+                            "code": sell_code,
+                            "name": sell_info["name"],
+                            "shares": int(quick_sell_shares),
+                            "price": round(cur_sell_p, 1),
+                            "total": round(quick_est_total),
+                            "memo": quick_sell_memo.strip(),
+                        }
+                    )
+                    save_account_data(st.session_state.current_account_id, data)
+                    st.success(f"{sell_info['name']} を {quick_sell_shares:,}株 売却しました！")
+                    st.rerun()
 
     # ==========================================================================
     # タブ3：取引履歴・提出用CSV
