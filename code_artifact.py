@@ -1,4 +1,197 @@
-# ... existing code ...
+"""
+授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
+- 東証の全上場企業（約4,000社）の実際の株価（約15〜20分遅れ）とチャートに自動連動
+- 日本語企業名の自動取得（主要銘柄辞書 + Yahoo!ファイナンス日本版連携）
+- 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
+- 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
+- 生徒・班ごとのデータ自動保存 ＆ JSONバックアップ復元 ＆ 提出用CSV出力
+"""
+
+import json
+import re
+import urllib.request
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+import yfinance as yf
+
+# ==============================================================================
+# ページ設定・定数
+# ==============================================================================
+st.set_page_config(
+    page_title="授業用 株式投資シミュレーター（現実株価連動版）",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+INITIAL_CASH = 5_000_000
+DEFAULT_DAYS = 90
+DATA_DIR = Path("sim_data")
+
+# プルダウンからすぐ選べる主要銘柄プリセット
+PRESET_STOCKS = {
+    "7203": "トヨタ自動車",
+    "7267": "本田技研工業（ホンダ）",
+    "6758": "ソニーグループ",
+    "7974": "任天堂",
+    "6501": "日立製作所",
+    "6861": "キーエンス",
+    "8035": "東京エレクトロン",
+    "6752": "パナソニックHD",
+    "9984": "ソフトバンクグループ",
+    "9432": "日本電信電話（NTT）",
+    "9433": "KDDI",
+    "4661": "オリエンタルランド",
+    "9983": "ファーストリテイリング（ユニクロ）",
+    "3382": "セブン＆アイ・ホールディングス",
+    "8267": "イオン",
+    "2702": "日本マクドナルドHD",
+    "6098": "リクルートホールディングス",
+    "2802": "味の素",
+    "2502": "アサヒグループHD",
+    "4452": "花王",
+    "8306": "三菱UFJフィナンシャルG",
+    "8316": "三井住友フィナンシャルG",
+    "8058": "三菱商事",
+    "8001": "伊藤忠商事",
+    "4502": "武田薬品工業",
+    "4568": "第一三共",
+    "9020": "JR東日本",
+    "9201": "日本航空（JAL）",
+    "9501": "東京電力HD",
+}
+
+# 4桁コード直接入力時にも即座に日本語名を表示するための拡張辞書
+JP_STOCK_NAMES = {
+    **PRESET_STOCKS,
+    "7201": "日産自動車",
+    "7269": "スズキ",
+    "7270": "SUBARU",
+    "7261": "マツダ",
+    "6902": "デンソー",
+    "5108": "ブリヂストン",
+    "6954": "ファナック",
+    "6702": "富士通",
+    "6701": "日本電気（NEC）",
+    "6503": "三菱電機",
+    "6762": "TDK",
+    "6981": "村田製作所",
+    "6857": "アドバンテスト",
+    "6920": "レーザーテック",
+    "6146": "ディスコ",
+    "6723": "ルネサスエレクトロニクス",
+    "6594": "ニデック",
+    "6971": "京セラ",
+    "7751": "キヤノン",
+    "4901": "富士フイルムHD",
+    "7741": "HOYA",
+    "9434": "ソフトバンク",
+    "4755": "楽天グループ",
+    "9684": "スクウェア・エニックスHD",
+    "4385": "メルカリ",
+    "4689": "LINEヤフー",
+    "9613": "NTTデータグループ",
+    "4307": "野村総合研究所",
+    "9766": "コナミグループ",
+    "9697": "カプコン",
+    "7832": "バンダイナムコHD",
+    "9602": "東宝",
+    "4751": "サイバーエージェント",
+    "7532": "パン・パシフィックHD（ドンキ）",
+    "3099": "三越伊勢丹HD",
+    "9843": "ニトリHD",
+    "7453": "良品計画",
+    "3092": "ZOZO",
+    "7550": "ゼンショーHD",
+    "2503": "キリンHD",
+    "4911": "資生堂",
+    "2914": "日本たばこ産業（JT）",
+    "2269": "明治ホールディングス",
+    "2801": "キッコーマン",
+    "2897": "日清食品HD",
+    "8411": "みずほフィナンシャルG",
+    "8604": "野村ホールディングス",
+    "8766": "東京海上HD",
+    "8591": "オリックス",
+    "8031": "三井物産",
+    "8053": "住友商事",
+    "8002": "丸紅",
+    "4503": "アステラス製薬",
+    "4519": "中外製薬",
+    "4543": "テルモ",
+    "4063": "信越化学工業",
+    "5401": "日本製鉄",
+    "1925": "大和ハウス工業",
+    "1928": "積水ハウス",
+    "8801": "三井不動産",
+    "8802": "三菱地所",
+    "6301": "小松製作所（コマツ）",
+    "6367": "ダイキン工業",
+    "7011": "三菱重工業",
+    "7012": "川崎重工業",
+    "7013": "IHI",
+    "9021": "JR西日本",
+    "9022": "JR東海",
+    "9202": "ANAホールディングス",
+    "9101": "日本郵船",
+    "9104": "商船三井",
+    "9064": "ヤマトHD",
+    "9531": "東京ガス",
+    "5020": "ENEOSホールディングス",
+}
+
+
+# ==============================================================================
+# 企業名取得・データ永続化ヘルパー
+# ==============================================================================
+@st.cache_data(ttl=86400, show_spinner=False)
+def resolve_japanese_company_name(code: str) -> str:
+    """4桁証券コードから東証上場企業の日本語名称を取得する"""
+    clean_code = code.strip().replace(".T", "")
+    if clean_code in JP_STOCK_NAMES:
+        return JP_STOCK_NAMES[clean_code]
+
+    # Yahoo!ファイナンス日本版のページタイトルから日本語社名を抽出
+    try:
+        url = f"https://finance.yahoo.co.jp/quote/{clean_code}.T"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        match = re.search(r"<title>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+        if match:
+            title_text = match.group(1).strip()
+            # 例: "トヨタ自動車(株)【7203】：株価・株式情報 - Yahoo!ファイナンス"
+            name_part = re.split(r"【|\[|：", title_text)[0].strip()
+            name_part = name_part.replace("(株)", "").replace("（株）", "").strip()
+            if name_part and "Yahoo" not in name_part and "見つかりません" not in name_part:
+                return name_part
+    except Exception:
+        pass
+
+    return f"東証銘柄 ({clean_code})"
+
+
+def ensure_data_dir() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def sanitize_account_id(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())
+    return cleaned or "default_group"
+
+
+def get_account_path(account_id: str) -> Path:
+    ensure_data_dir()
+    return DATA_DIR / f"{account_id}.json"
+
+
 def list_existing_accounts() -> list[str]:
     ensure_data_dir()
     files = sorted(DATA_DIR.glob("*.json"))
@@ -25,26 +218,209 @@ def create_default_account_data(display_name: str, pin: str = "") -> dict:
 
 
 def load_account_data(account_id: str) -> dict:
-# ... existing code ...
-    # --------------------------------------------------------------------------
-    # サイドバー：生徒・班アカウント管理 ＆ 授業期間設定 ＆ バックアップ
-    # --------------------------------------------------------------------------
+    path = get_account_path(account_id)
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "cash" in data:
+                return data
+        except Exception:
+            pass
+    default_data = create_default_account_data(account_id, pin="")
+    save_account_data(account_id, default_data)
+    return default_data
+
+
+def save_account_data(account_id: str, data: dict) -> None:
+    path = get_account_path(account_id)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def delete_account_data(account_id: str) -> None:
+    path = get_account_path(account_id)
+    if path.exists():
+        path.unlink()
+
+
+# ==============================================================================
+# 現実株価・チャートデータ取得（yfinance）
+# ==============================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> dict:
+    """東証銘柄(.T)の最新株価と過去の価格履歴を取得する"""
+    clean_code = code.strip().replace(".T", "")
+    ticker_symbol = f"{clean_code}.T"
+    company_name = resolve_japanese_company_name(clean_code)
+
+    try:
+        ticker = yf.Ticker(ticker_symbol)
+        df = ticker.history(period=period, interval=interval, auto_adjust=False)
+
+        # 休日や夜間など1日足が空の場合は5日足にフォールバック
+        if df is None or df.empty:
+            df = ticker.history(period="5d", interval="1d", auto_adjust=False)
+
+        if df is None or df.empty:
+            return {"ok": False, "error": f"証券コード「{clean_code}」の株価データが見つかりませんでした。"}
+
+        df = df.dropna(subset=["Close"])
+        if df.empty:
+            return {"ok": False, "error": f"証券コード「{clean_code}」の有効な終値データがありません。"}
+
+        current_price = float(df["Close"].iloc[-1])
+        prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else float(df["Open"].iloc[-1])
+        open_price = float(df["Open"].iloc[-1])
+        high_price = float(df["High"].iloc[-1])
+        low_price = float(df["Low"].iloc[-1])
+
+        diff = current_price - prev_price
+        diff_pct = (diff / prev_price * 100.0) if prev_price > 0 else 0.0
+
+        return {
+            "ok": True,
+            "code": clean_code,
+            "name": company_name,
+            "price": current_price,
+            "prev_price": prev_price,
+            "open": open_price,
+            "high": high_price,
+            "low": low_price,
+            "diff": diff,
+            "diff_pct": diff_pct,
+            "df": df,
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"株価取得中にエラーが発生しました: {e}"}
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_latest_prices_batch(codes: tuple[str, ...]) -> dict[str, float]:
+    """保有銘柄の最新株価をまとめて取得する"""
+    prices: dict[str, float] = {}
+    for code in codes:
+        res = fetch_stock_data(code, period="5d", interval="1d")
+        if res.get("ok"):
+            prices[code] = float(res["price"])
+    return prices
+
+
+# ==============================================================================
+# チャート描画（Plotly）
+# ==============================================================================
+def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
+    plot_df = df.copy()
+    plot_df["MA5"] = plot_df["Close"].rolling(window=5).mean()
+    plot_df["MA20"] = plot_df["Close"].rolling(window=20).mean()
+
+    x_labels = [
+        idx.strftime("%m/%d %H:%M") if getattr(idx, "hour", 0) != 0 or getattr(idx, "minute", 0) != 0 else idx.strftime("%Y/%m/%d")
+        for idx in plot_df.index
+    ]
+
+    fig = go.Figure()
+
+    # ローソク足（日本市場に合わせて上昇＝緑/赤、ここでは視認性の高い緑上昇・赤下落）
+    fig.add_trace(
+        go.Candlestick(
+            x=x_labels,
+            open=plot_df["Open"],
+            high=plot_df["High"],
+            low=plot_df["Low"],
+            close=plot_df["Close"],
+            name="株価",
+            increasing_line_color="#10b981",
+            decreasing_line_color="#ef4444",
+        )
+    )
+
+    # 5日移動平均線
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=plot_df["MA5"],
+            mode="lines",
+            name="MA5（短期線）",
+            line=dict(color="#f59e0b", width=1.6),
+        )
+    )
+
+    # 20日移動平均線
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=plot_df["MA20"],
+            mode="lines",
+            name="MA20（中期線）",
+            line=dict(color="#8b5cf6", width=1.6, dash="dot"),
+        )
+    )
+
+    fig.update_layout(
+        title=dict(text=title_label, font=dict(size=16)),
+        xaxis_rangeslider_visible=False,
+        height=400,
+        margin=dict(l=10, r=10, t=45, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        yaxis=dict(tickformat=",", title="株価 (円)"),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def build_asset_history_chart(history: list[dict], initial_cash: int) -> go.Figure:
+    hist_df = pd.DataFrame(history)
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=hist_df["date"],
+            y=hist_df["total_asset"],
+            mode="lines+markers",
+            name="総資産",
+            line=dict(color="#2563eb", width=3),
+            fill="tozeroy",
+            fillcolor="rgba(37, 99, 235, 0.1)",
+        )
+    )
+    fig.add_hline(
+        y=initial_cash,
+        line_dash="dash",
+        line_color="#94a3b8",
+        annotation_text="初期資金 (500万円)",
+        annotation_position="top left",
+    )
+    fig.update_layout(
+        title="総資産の推移",
+        height=340,
+        margin=dict(l=10, r=10, t=45, b=10),
+        yaxis=dict(tickformat=",", title="金額 (円)"),
+        hovermode="x unified",
+    )
+    return fig
+
+
+# ==============================================================================
+# メインアプリケーション
+# ==============================================================================
+def main() -> None:
     if "unlocked_accounts" not in st.session_state:
         st.session_state.unlocked_accounts = set()
 
+    # --------------------------------------------------------------------------
+    # サイドバー：生徒・班アカウント管理 ＆ パスワードロック ＆ バックアップ
+    # --------------------------------------------------------------------------
     with st.sidebar:
         st.header("🏫 授業アカウント・設定")
 
         existing_accounts = list_existing_accounts()
-        if "current_account_id" not in st.session_state:
+        if "current_account_id" not in st.session_state or st.session_state.current_account_id not in existing_accounts:
             st.session_state.current_account_id = existing_accounts[0]
 
         selected_acc = st.selectbox(
             "生徒・班を選択",
             options=existing_accounts,
-            index=existing_accounts.index(st.session_state.current_account_id)
-            if st.session_state.current_account_id in existing_accounts
-            else 0,
+            index=existing_accounts.index(st.session_state.current_account_id),
         )
         st.session_state.current_account_id = selected_acc
 
@@ -76,7 +452,7 @@ def load_account_data(account_id: str) -> dict:
         is_locked = bool(account_pin) and (st.session_state.current_account_id not in st.session_state.unlocked_accounts)
 
         if is_locked:
-            st.warning("🔒 ロック中のためメニューを非表示にしています。右側の画面で暗証番号を入力してください。")
+            st.warning("🔒 ロック中のためメニューを非表示にしています。右側の画面で4桁の暗証番号を入力してください。")
         else:
             if account_pin:
                 if st.button("🔒 この班をロックする", use_container_width=True):
@@ -97,7 +473,17 @@ def load_account_data(account_id: str) -> dict:
 
             st.divider()
             st.subheader("💾 データの保存・復元（重要）")
-# ... existing code ...
+            st.caption("クラウドサーバー再起動に備え、授業の終わりにJSON保存をおすすめします。")
+
+            json_str = json.dumps(data, ensure_ascii=False, indent=2)
+            st.download_button(
+                label="📥 今日のデータを保存 (JSON)",
+                data=json_str.encode("utf-8"),
+                file_name=f"stock_sim_{st.session_state.current_account_id}_{date.today().isoformat()}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+
             with st.expander("📂 保存したJSONから復元する"):
                 uploaded_backup = st.file_uploader("バックアップJSONを選択", type=["json"], key="backup_uploader")
                 if uploaded_backup is not None:
@@ -118,15 +504,28 @@ def load_account_data(account_id: str) -> dict:
                             st.error(f"読み込みに失敗しました: {e}")
 
             st.divider()
-# ... existing code ...
+            with st.expander("📅 運用期間設定（3ヶ月）"):
+                start_d = st.date_input("開始日", value=date.fromisoformat(data["start_date"]))
+                end_d = st.date_input("終了日", value=date.fromisoformat(data["end_date"]))
+                if st.button("期間を保存", use_container_width=True):
+                    data["start_date"] = start_d.isoformat()
+                    data["end_date"] = end_d.isoformat()
+                    save_account_data(st.session_state.current_account_id, data)
+                    st.success("期間を更新しました。")
+                    st.rerun()
+
             with st.expander("⚠️ データ初期化・班の削除"):
                 st.caption("初期資金500万円・取引履歴ゼロの状態に戻します。")
-                reset_pin_input = st.text_input(
-                    "確認用：暗証番号（4桁）",
-                    max_chars=4,
-                    type="password",
-                    key=f"reset_pin_{st.session_state.current_account_id}",
-                ) if account_pin else ""
+                reset_pin_input = (
+                    st.text_input(
+                        "確認用：暗証番号（4桁）",
+                        max_chars=4,
+                        type="password",
+                        key=f"reset_pin_{st.session_state.current_account_id}",
+                    )
+                    if account_pin
+                    else ""
+                )
                 if st.button("この班のデータをリセット", type="secondary", use_container_width=True):
                     if account_pin and reset_pin_input != account_pin:
                         st.error("暗証番号が一致しません。")
@@ -142,12 +541,16 @@ def load_account_data(account_id: str) -> dict:
                     f"「{data['display_name']}」を完全に削除する",
                     key=f"confirm_del_{st.session_state.current_account_id}",
                 )
-                del_pin_input = st.text_input(
-                    "削除用：暗証番号（4桁）を入力",
-                    max_chars=4,
-                    type="password",
-                    key=f"del_pin_{st.session_state.current_account_id}",
-                ) if account_pin else ""
+                del_pin_input = (
+                    st.text_input(
+                        "削除用：暗証番号（4桁）を入力",
+                        max_chars=4,
+                        type="password",
+                        key=f"del_pin_{st.session_state.current_account_id}",
+                    )
+                    if account_pin
+                    else ""
+                )
                 if st.button(
                     "🗑️ この班を削除する",
                     type="primary",
@@ -164,7 +567,9 @@ def load_account_data(account_id: str) -> dict:
                         st.toast("班を削除しました。", icon="🗑️")
                         st.rerun()
 
-    # ロック中の場合はメイン画面にパスワード認証画面のみを表示して保護する
+    # --------------------------------------------------------------------------
+    # ロック中の場合はパスワード認証画面のみを表示して保護
+    # --------------------------------------------------------------------------
     if is_locked:
         st.title(f"🔒 {data['display_name']} のアカウント認証")
         st.info("他の班からの誤操作・いたずら防止のため、班の作成時に設定した **4桁の暗証番号** を入力してください。")
@@ -184,4 +589,327 @@ def load_account_data(account_id: str) -> dict:
     # --------------------------------------------------------------------------
     # 保有銘柄の最新株価評価 ＆ 上部ダッシュボード
     # --------------------------------------------------------------------------
-# ... existing code ...
+    st.title(f"📈 授業用 株式投資シミュレーター（{data['display_name']}）")
+    st.caption("東証上場企業の実際の株価（約15〜20分遅れ）とチャートに自動連動しています。")
+
+    portfolio: dict = data.get("portfolio", {})
+    held_codes = tuple(sorted([c for c, pos in portfolio.items() if pos.get("shares", 0) > 0]))
+    latest_prices = fetch_latest_prices_batch(held_codes) if held_codes else {}
+
+    stock_value = 0.0
+    for code, pos in portfolio.items():
+        shares = pos.get("shares", 0)
+        if shares > 0:
+            cur_p = latest_prices.get(code, pos.get("avg_price", 0.0))
+            stock_value += cur_p * shares
+
+    cash = float(data.get("cash", INITIAL_CASH))
+    initial_cash = float(data.get("initial_cash", INITIAL_CASH))
+    total_asset = cash + stock_value
+    profit_loss = total_asset - initial_cash
+    profit_rate = (profit_loss / initial_cash * 100.0) if initial_cash > 0 else 0.0
+
+    # 本日の資産評価スナップショットを自動記録
+    today_str = date.today().isoformat()
+    history = data.get("history", [])
+    snapshot = {
+        "date": today_str,
+        "total_asset": round(total_asset),
+        "cash": round(cash),
+        "stock_value": round(stock_value),
+    }
+    if history and history[-1].get("date") == today_str:
+        if history[-1] != snapshot:
+            history[-1] = snapshot
+            data["history"] = history
+            save_account_data(st.session_state.current_account_id, data)
+    else:
+        history.append(snapshot)
+        data["history"] = history
+        save_account_data(st.session_state.current_account_id, data)
+
+    # 期間チェック
+    start_date_obj = date.fromisoformat(data["start_date"])
+    end_date_obj = date.fromisoformat(data["end_date"])
+    today_obj = date.today()
+    remaining_days = (end_date_obj - today_obj).days
+    is_expired = remaining_days < 0
+
+    if is_expired:
+        st.warning("⏰ シミュレーション運用期間が終了しました！新規の売買はロックされています。「取引履歴・提出用CSV」タブから提出用ファイルを出力してください。")
+
+    # ダッシュボード4指標
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("総資産（現金＋株式）", f"¥{round(total_asset):,}", f"{profit_loss:+,.0f}円 ({profit_rate:+.2f}%)")
+    m2.metric("現金残高（買付余力）", f"¥{round(cash):,}")
+    m3.metric("保有株式 評価額", f"¥{round(stock_value):,}", f"保有銘柄数: {len(held_codes)}銘柄")
+    m4.metric(
+        "残り運用期間",
+        "期間終了" if is_expired else f"残り {remaining_days} 日",
+        f"{data['start_date']} ～ {data['end_date']}",
+        delta_color="off",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------------------------------
+    # メイン3タブ
+    # --------------------------------------------------------------------------
+    tab_trade, tab_portfolio, tab_history = st.tabs(
+        ["📊 現実チャート・株式売買", "💼 ポートフォリオ・資産推移", "📝 取引履歴・提出用CSV"]
+    )
+
+    # ==========================================================================
+    # タブ1：現実チャート・株式売買
+    # ==========================================================================
+    with tab_trade:
+        col_chart, col_order = st.columns([1.65, 1.0], gap="large")
+
+        with col_chart:
+            st.subheader("1. 企業を選ぶ（東証の全上場企業 約4,000社対応）")
+            sel_c1, sel_c2 = st.columns([1.2, 1.0])
+
+            with sel_c1:
+                preset_options = [f"{code} : {name}" for code, name in PRESET_STOCKS.items()]
+                selected_preset = st.selectbox("主要銘柄プリセットから選ぶ", options=preset_options)
+                preset_code = selected_preset.split(":")[0].strip()
+
+            with sel_c2:
+                custom_code = st.text_input(
+                    "または証券コード（4桁）を直接入力",
+                    placeholder="例: 6981（村田製作所）",
+                    max_chars=5,
+                ).strip()
+
+            target_code = custom_code if custom_code else preset_code
+
+            period_map = {
+                "3ヶ月（日足）": ("3mo", "1d"),
+                "6ヶ月（日足）": ("6mo", "1d"),
+                "1年（日足）": ("1y", "1d"),
+                "1日（5分足）": ("1d", "5m"),
+                "5日（15分足）": ("5d", "15m"),
+            }
+            period_label = st.radio(
+                "チャートの時間足",
+                options=list(period_map.keys()),
+                horizontal=True,
+            )
+            period_val, interval_val = period_map[period_label]
+
+            with st.spinner(f"証券コード {target_code} の最新株価を取得中..."):
+                stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
+
+            if not stock_res.get("ok"):
+                st.error(stock_res.get("error", "株価を取得できませんでした。"))
+            else:
+                disp_name = stock_res["name"]
+                cur_price = stock_res["price"]
+                diff_val = stock_res["diff"]
+                diff_pct = stock_res["diff_pct"]
+
+                st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
+                p1, p2, p3, p4 = st.columns(4)
+                p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
+                p2.metric("始値", f"¥{stock_res['open']:,.1f}")
+                p3.metric("高値", f"¥{stock_res['high']:,.1f}")
+                p4.metric("安値", f"¥{stock_res['low']:,.1f}")
+
+                fig = build_candlestick_chart(stock_res["df"], f"{disp_name}（{stock_res['code']}）株価チャート")
+                st.plotly_chart(fig, use_container_width=True)
+
+        with col_order:
+            st.subheader("2. 売買注文を出す")
+            if not stock_res.get("ok"):
+                st.info("有効な銘柄を選択すると注文パネルが表示されます。")
+            else:
+                code_str = stock_res["code"]
+                disp_name = stock_res["name"]
+                unit_price = float(stock_res["price"])
+                owned_shares = int(portfolio.get(code_str, {}).get("shares", 0))
+
+                st.info(f"**対象銘柄**: {disp_name}（{code_str}）\n\n**現在保有株数**: {owned_shares:,} 株")
+
+                side = st.radio("売買区分", options=["買い注文（BUY）", "売り注文（SELL）"], horizontal=True)
+                is_buy = side.startswith("買い")
+
+                if is_buy:
+                    max_shares = int(cash // unit_price) if unit_price > 0 else 0
+                    st.caption(f"買付可能上限: **{max_shares:,} 株**（買付余力: ¥{round(cash):,}）")
+                else:
+                    max_shares = owned_shares
+                    st.caption(f"売却可能上限: **{max_shares:,} 株**")
+
+                shares_input = st.number_input(
+                    "注文株数（1株単位で購入可能）",
+                    min_value=1,
+                    max_value=max(1, max_shares),
+                    value=min(100, max(1, max_shares)) if max_shares > 0 else 1,
+                    step=1,
+                )
+
+                est_total = unit_price * shares_input
+                st.metric("概算約定金額（手数料無料）", f"¥{round(est_total):,}")
+
+                memo_input = st.text_input(
+                    "投資理由メモ（振り返り・提出用）",
+                    placeholder="例: 新商品の発表で今後の売上成長を期待",
+                )
+
+                btn_disabled = is_expired or (max_shares <= 0) or (shares_input > max_shares)
+                btn_label = "買い注文を確定する" if is_buy else "売り注文を確定する"
+
+                if st.button(btn_label, type="primary", disabled=btn_disabled, use_container_width=True):
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    if is_buy:
+                        if est_total > cash:
+                            st.error("現金残高が不足しています。")
+                        else:
+                            data["cash"] = cash - est_total
+                            pos = portfolio.get(code_str, {"name": disp_name, "shares": 0, "avg_price": 0.0})
+                            new_shares = pos["shares"] + int(shares_input)
+                            new_avg = ((pos["shares"] * pos["avg_price"]) + est_total) / new_shares
+                            portfolio[code_str] = {
+                                "name": disp_name,
+                                "shares": new_shares,
+                                "avg_price": new_avg,
+                            }
+                            data["portfolio"] = portfolio
+                            data["transactions"].append(
+                                {
+                                    "datetime": now_str,
+                                    "type": "購入",
+                                    "code": code_str,
+                                    "name": disp_name,
+                                    "shares": int(shares_input),
+                                    "price": round(unit_price, 1),
+                                    "total": round(est_total),
+                                    "memo": memo_input.strip(),
+                                }
+                            )
+                            save_account_data(st.session_state.current_account_id, data)
+                            st.success(f"{disp_name} を {shares_input:,}株 購入しました！")
+                            st.rerun()
+                    else:
+                        if shares_input > owned_shares:
+                            st.error("保有株数を超えています。")
+                        else:
+                            data["cash"] = cash + est_total
+                            rem_shares = owned_shares - int(shares_input)
+                            if rem_shares == 0:
+                                portfolio.pop(code_str, None)
+                            else:
+                                portfolio[code_str]["shares"] = rem_shares
+                            data["portfolio"] = portfolio
+                            data["transactions"].append(
+                                {
+                                    "datetime": now_str,
+                                    "type": "売却",
+                                    "code": code_str,
+                                    "name": disp_name,
+                                    "shares": int(shares_input),
+                                    "price": round(unit_price, 1),
+                                    "total": round(est_total),
+                                    "memo": memo_input.strip(),
+                                }
+                            )
+                            save_account_data(st.session_state.current_account_id, data)
+                            st.success(f"{disp_name} を {shares_input:,}株 売却しました！")
+                            st.rerun()
+
+    # ==========================================================================
+    # タブ2：ポートフォリオ・資産推移
+    # ==========================================================================
+    with tab_portfolio:
+        st.subheader("総資産の推移グラフ")
+        if data.get("history"):
+            st.plotly_chart(build_asset_history_chart(data["history"], int(initial_cash)), use_container_width=True)
+
+        st.subheader("保有銘柄一覧（リアルタイム評価）")
+        if not held_codes:
+            st.info("現在保有している銘柄はありません。「現実チャート・株式売買」タブから購入してみましょう。")
+        else:
+            rows = []
+            for code in held_codes:
+                pos = portfolio[code]
+                shares = int(pos["shares"])
+                avg_p = float(pos["avg_price"])
+                cur_p = float(latest_prices.get(code, avg_p))
+                eval_val = cur_p * shares
+                cost_val = avg_p * shares
+                pl = eval_val - cost_val
+                pl_pct = (pl / cost_val * 100.0) if cost_val > 0 else 0.0
+                name_str = pos.get("name") or resolve_japanese_company_name(code)
+                rows.append(
+                    {
+                        "証券コード": code,
+                        "企業名": name_str,
+                        "保有株数": f"{shares:,}株",
+                        "平均取得単価": f"¥{avg_p:,.1f}",
+                        "現在株価": f"¥{cur_p:,.1f}",
+                        "評価額": f"¥{round(eval_val):,}",
+                        "含み損益": f"{pl:+,.0f}円 ({pl_pct:+.2f}%)",
+                    }
+                )
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # ==========================================================================
+    # タブ3：取引履歴・提出用CSV
+    # ==========================================================================
+    with tab_history:
+        st.subheader("先生への提出用CSV出力")
+        st.caption("ExcelやGoogleスプレッドシートでそのまま開けるCSVファイル（総資産サマリー・全取引履歴・投資理由メモ入り）をダウンロードできます。")
+
+        tx_list = data.get("transactions", [])
+
+        # Excel文字化け防止用のUTF-8 BOM付きCSVを生成
+        summary_lines = [
+            f"クラス・班名,{data['display_name']}",
+            f"運用期間,{data['start_date']} ～ {data['end_date']}",
+            f"初期資金,{round(initial_cash)}",
+            f"現在総資産,{round(total_asset)}",
+            f"現金残高,{round(cash)}",
+            f"保有株式評価額,{round(stock_value)}",
+            f"通算損益,{round(profit_loss)}",
+            f"通算損益率,{profit_rate:.2f}%",
+            "",
+            "日時,売買,証券コード,企業名,株数,約定単価,約定金額,投資理由メモ",
+        ]
+        for tx in tx_list:
+            memo_escaped = str(tx.get("memo", "")).replace('"', '""')
+            summary_lines.append(
+                f"{tx['datetime']},{tx['type']},{tx['code']},{tx['name']},{tx['shares']},{tx['price']},{tx['total']},\"{memo_escaped}\""
+            )
+
+        csv_bytes = ("\ufeff" + "\r\n".join(summary_lines)).encode("utf-8")
+        st.download_button(
+            label="📥 提出用CSVをダウンロード",
+            data=csv_bytes,
+            file_name=f"投資シミュレーション提出_{st.session_state.current_account_id}_{date.today().isoformat()}.csv",
+            mime="text/csv",
+            type="primary",
+        )
+
+        st.divider()
+        st.subheader("売買履歴一覧")
+        if not tx_list:
+            st.info("まだ取引履歴がありません。")
+        else:
+            tx_df = pd.DataFrame(list(reversed(tx_list)))
+            tx_df = tx_df.rename(
+                columns={
+                    "datetime": "日時",
+                    "type": "売買",
+                    "code": "証券コード",
+                    "name": "企業名",
+                    "shares": "株数",
+                    "price": "約定単価(円)",
+                    "total": "約定金額(円)",
+                    "memo": "投資理由メモ",
+                }
+            )
+            st.dataframe(tx_df, use_container_width=True, hide_index=True)
+
+
+if __name__ == "__main__":
+    main()
