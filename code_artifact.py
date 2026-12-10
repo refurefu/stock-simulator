@@ -6,12 +6,12 @@
 - 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
 - 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
 - 生徒・班ごとのデータ自動保存 ＆ JSONバックアップ復元 ＆ 提出用CSV出力
-"""
-
+import io
 import json
 import re
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -242,8 +242,65 @@ def get_account_path(account_id: str) -> Path:
 def list_existing_accounts() -> list[str]:
     ensure_data_dir()
     files = sorted(DATA_DIR.glob("*.json"))
-    names = [f.stem for f in files]
+    names = [f.stem for f in files if not f.stem.startswith("_")]
     return names if names else ["1年A組_1班"]
+
+
+TEACHER_CONFIG_PATH = DATA_DIR / "_teacher_config.json"
+
+
+def load_teacher_password() -> str:
+    """教員用管理メニューのパスワードを取得する（未設定時は空文字）"""
+    ensure_data_dir()
+    if TEACHER_CONFIG_PATH.exists():
+        try:
+            with open(TEACHER_CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            return str(cfg.get("password", "")).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def save_teacher_password(password: str) -> None:
+    """教員用管理メニューのパスワードを保存する"""
+    ensure_data_dir()
+    with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump({"password": password.strip()}, f, ensure_ascii=False, indent=2)
+
+
+def build_all_accounts_zip() -> tuple[bytes, int]:
+    """登録されている全班のJSONデータを1つのZIPファイルにまとめる"""
+    ensure_data_dir()
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for json_file in sorted(DATA_DIR.glob("*.json")):
+            if json_file.stem.startswith("_"):
+                continue
+            zf.write(json_file, arcname=json_file.name)
+            count += 1
+    return buf.getvalue(), count
+
+
+def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
+    """ZIPファイル内の全班JSONデータを一括復元し、復元した班数を返す"""
+    ensure_data_dir()
+    restored_count = 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        for info in zf.infolist():
+            if info.is_dir() or not info.filename.lower().endswith(".json"):
+                continue
+            base_stem = Path(info.filename).stem
+            if base_stem.startswith("_"):
+                continue
+            raw_bytes = zf.read(info.filename)
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(parsed, dict) and "cash" in parsed and "portfolio" in parsed:
+                acc_id = sanitize_account_id(base_stem)
+                save_account_data(acc_id, parsed)
+                restored_count += 1
+    return restored_count
 
 
 def create_default_account_data(display_name: str, pin: str = "") -> dict:
@@ -767,6 +824,162 @@ def main() -> None:
                         st.session_state.current_account_id = remaining_accounts[0]
                         st.toast("班を削除しました。", icon="🗑️")
                         st.rerun()
+
+        st.divider()
+        with st.expander("👩‍🏫 教員用管理メニュー（一括保存・復元）"):
+            teacher_pw = load_teacher_password()
+            if "teacher_unlocked" not in st.session_state:
+                st.session_state.teacher_unlocked = False
+
+            if not teacher_pw:
+                st.caption("最初に教員用パスワードを設定すると、全班の一括バックアップ・復元・成績CSV出力が使えます。")
+                new_tpw = st.text_input(
+                    "教員用パスワードを設定（4文字以上）",
+                    type="password",
+                    key="setup_teacher_pw",
+                    placeholder="例: 9999",
+                )
+                if st.button("教員用パスワードを登録", use_container_width=True, key="btn_setup_tpw"):
+                    if len(new_tpw.strip()) < 4:
+                        st.error("4文字以上のパスワードを入力してください。")
+                    else:
+                        save_teacher_password(new_tpw.strip())
+                        st.session_state.teacher_unlocked = True
+                        st.success("教員用パスワードを設定しました！")
+                        st.rerun()
+
+            elif not st.session_state.teacher_unlocked:
+                entered_tpw = st.text_input(
+                    "教員用パスワードを入力",
+                    type="password",
+                    key="login_teacher_pw",
+                )
+                if st.button("🔓 教員メニューを開く", use_container_width=True, key="btn_login_tpw"):
+                    if entered_tpw == teacher_pw:
+                        st.session_state.teacher_unlocked = True
+                        st.rerun()
+                    else:
+                        st.error("教員用パスワードが違います。")
+
+            else:
+                st.success("✅ 教員モード認証済み")
+
+                # 1. 全班一括バックアップ（ZIP）
+                zip_bytes, group_cnt = build_all_accounts_zip()
+                st.download_button(
+                    label=f"📦 全班一括バックアップ (ZIP / {group_cnt}班)",
+                    data=zip_bytes,
+                    file_name=f"class_all_groups_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.zip",
+                    mime="application/zip",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+                # 2. 全班の成績評価用CSV出力
+                rank_df_export = compute_class_ranking()
+                if not rank_df_export.empty:
+                    csv_export_df = rank_df_export[
+                        [
+                            "rank_num",
+                            "display_name",
+                            "total_asset",
+                            "cash",
+                            "stock_value",
+                            "profit_loss",
+                            "profit_rate",
+                            "holdings_count",
+                            "tx_count",
+                        ]
+                    ].rename(
+                        columns={
+                            "rank_num": "順位",
+                            "display_name": "クラス・班名",
+                            "total_asset": "総資産(円)",
+                            "cash": "現金残高(円)",
+                            "stock_value": "保有株式評価額(円)",
+                            "profit_loss": "通算損益(円)",
+                            "profit_rate": "通算損益率(%)",
+                            "holdings_count": "保有銘柄数",
+                            "tx_count": "取引回数",
+                        }
+                    )
+                    csv_export_df["通算損益率(%)"] = csv_export_df["通算損益率(%)"].map(lambda x: f"{x:.2f}")
+                    all_csv_bytes = ("\ufeff" + csv_export_df.to_csv(index=False)).encode("utf-8")
+                    st.download_button(
+                        label="📊 全班の成績一覧CSVを出力",
+                        data=all_csv_bytes,
+                        file_name=f"クラス全員成績一覧_{date.today().isoformat()}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+
+                st.markdown("---")
+                # 3. 各班の暗証番号（4桁）一覧確認・再設定
+                st.markdown("**🔑 各班の暗証番号（4桁）確認・再設定**")
+                st.caption("生徒が暗証番号を忘れた場合は、以下の一覧から確認または再設定できます。")
+                pin_rows = []
+                for acc_id in list_existing_accounts():
+                    acc_d = load_account_data(acc_id)
+                    p_val = str(acc_d.get("pin", "")).strip()
+                    pin_rows.append(
+                        {
+                            "クラス・班名": acc_d.get("display_name", acc_id),
+                            "暗証番号": p_val if p_val else "未設定",
+                        }
+                    )
+                st.dataframe(pd.DataFrame(pin_rows), use_container_width=True, hide_index=True)
+
+                target_pin_acc = st.selectbox(
+                    "暗証番号を変更する班",
+                    options=list_existing_accounts(),
+                    key="teacher_edit_pin_acc",
+                )
+                new_pin_by_teacher = st.text_input(
+                    "新しい数字4桁（空欄でロック解除）",
+                    max_chars=4,
+                    key="teacher_new_pin_val",
+                    placeholder="例: 1234",
+                )
+                if st.button("暗証番号を更新する", use_container_width=True, key="btn_teacher_update_pin"):
+                    cleaned_p = new_pin_by_teacher.strip()
+                    if cleaned_p and not re.fullmatch(r"\d{4}", cleaned_p):
+                        st.error("半角数字4桁、または空欄を入力してください。")
+                    else:
+                        t_data = load_account_data(target_pin_acc)
+                        t_data["pin"] = cleaned_p
+                        save_account_data(target_pin_acc, t_data)
+                        if not cleaned_p:
+                            st.session_state.unlocked_accounts.add(target_pin_acc)
+                        st.success(f"「{t_data.get('display_name', target_pin_acc)}」の暗証番号を更新しました！")
+                        st.rerun()
+
+                st.markdown("---")
+                # 4. ZIPから全班一括復元
+                st.caption("サーバー再起動時は、保存したZIPから全班を一括復元できます。")
+                uploaded_zip = st.file_uploader(
+                    "一括バックアップZIPを選択",
+                    type=["zip"],
+                    key="teacher_zip_uploader",
+                )
+                if uploaded_zip is not None:
+                    if st.button("📂 ZIPから全班を一括復元する", use_container_width=True, key="btn_restore_zip"):
+                        try:
+                            cnt = restore_all_accounts_from_zip(uploaded_zip.getvalue())
+                            if cnt > 0:
+                                existing_after = list_existing_accounts()
+                                if st.session_state.current_account_id not in existing_after:
+                                    st.session_state.current_account_id = existing_after[0]
+                                st.success(f"{cnt} 班分のデータを一括復元しました！")
+                                st.rerun()
+                            else:
+                                st.error("ZIP内に有効な班データが見つかりませんでした。")
+                        except Exception as e:
+                            st.error(f"ZIPの復元に失敗しました: {e}")
+
+                st.markdown("---")
+                if st.button("🔒 教員メニューをロックする", use_container_width=True, key="btn_lock_tpw"):
+                    st.session_state.teacher_unlocked = False
+                    st.rerun()
 
     # --------------------------------------------------------------------------
     # ロック中の場合はパスワード認証画面のみを表示して保護
