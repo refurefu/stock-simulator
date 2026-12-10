@@ -2,10 +2,10 @@
 授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
 - 東証の全上場企業（約4,000社）の実際の株価（約15〜20分遅れ）とチャートに自動連動
 - 企業名（名称）検索 ＆ 4桁証券コード検索 ＆ 主要銘柄プリセットに対応
-- ワンクリック「最新株価に更新」ボタン搭載
+- ワンクリック「最新株価に更新」ボタン ＆ お気に入り（ウォッチリスト）機能搭載
 - 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
 - 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
-- 生徒・班ごとのデータ自動保存 ＆ JSONバックアップ復元 ＆ 提出用CSV出力
+- クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・暗証番号確認）搭載
 """
 import io
 import json
@@ -34,6 +34,7 @@ st.set_page_config(
 INITIAL_CASH = 5_000_000
 DEFAULT_DAYS = 90
 DATA_DIR = Path("sim_data")
+TEACHER_CONFIG_PATH = DATA_DIR / "_teacher_config.json"
 
 # チャート右上のツールバーをシンプルにし、誤操作を防ぐ設定
 PLOTLY_CONFIG = {
@@ -253,9 +254,6 @@ def list_existing_accounts() -> list[str]:
     return names if names else ["1年A組_1班"]
 
 
-TEACHER_CONFIG_PATH = DATA_DIR / "_teacher_config.json"
-
-
 def load_teacher_password() -> str:
     """教員用管理メニューのパスワードを取得する（未設定時は空文字）"""
     ensure_data_dir()
@@ -452,7 +450,7 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
             x=x_labels,
             y=plot_df["MA5"],
             mode="lines",
-            name="MA5（短期線）",
+            name="MA5(短期)",
             line=dict(color="#f59e0b", width=1.6),
         )
     )
@@ -462,24 +460,23 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
             x=x_labels,
             y=plot_df["MA20"],
             mode="lines",
-            name="MA20（中期線）",
+            name="MA20(中期)",
             line=dict(color="#8b5cf6", width=1.6, dash="dot"),
         )
     )
 
     fig.update_layout(
-        title=dict(text=title_label, font=dict(size=16), x=0, xanchor="left"),
+        title=dict(text=title_label, font=dict(size=15), x=0, xanchor="left", y=0.98, yanchor="top"),
         xaxis_rangeslider_visible=False,
-        height=430,
-        margin=dict(l=10, r=10, t=55, b=55),
-        # 凡例（表示/非表示切替）をチャート下部に配置し、右上のズーム・パン機能と重ならないように分離
+        height=440,
+        margin=dict(l=10, r=10, t=85, b=35),
+        # 凡例をグラフ枠のすぐ上（左寄せ）に配置し、右上のズーム機能とも下の日付ラベルとも重ならないように分離
         legend=dict(
             orientation="h",
-            yanchor="top",
-            y=-0.15,
-            xanchor="center",
-            x=0.5,
-            bgcolor="rgba(255, 255, 255, 0.8)",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
         ),
         yaxis=dict(tickformat=",", title="株価 (円)"),
         hovermode="x unified",
