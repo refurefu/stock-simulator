@@ -589,8 +589,23 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # 保有銘柄の最新株価評価 ＆ 上部ダッシュボード
     # --------------------------------------------------------------------------
-    st.title(f"📈 授業用 株式投資シミュレーター（{data['display_name']}）")
-    st.caption("東証上場企業の実際の株価（約15〜20分遅れ）とチャートに自動連動しています。")
+    head_col1, head_col2 = st.columns([3.2, 1.0])
+    with head_col1:
+        st.title(f"📈 授業用 株式投資シミュレーター（{data['display_name']}）")
+        st.caption(
+            f"東証上場企業の実際の株価（約15〜20分遅れ）とチャートに自動連動しています。（取得時刻: {datetime.now().strftime('%H:%M:%S')}）"
+        )
+    with head_col2:
+        st.write("")
+        if st.button(
+            "🔄 最新株価に更新",
+            use_container_width=True,
+            help="チャートと保有銘柄の評価額を最新の現実株価に更新します",
+        ):
+            fetch_stock_data.clear()
+            fetch_latest_prices_batch.clear()
+            st.toast("最新の現実株価に更新しました！", icon="🔄")
+            st.rerun()
 
     portfolio: dict = data.get("portfolio", {})
     held_codes = tuple(sorted([c for c, pos in portfolio.items() if pos.get("shares", 0) > 0]))
