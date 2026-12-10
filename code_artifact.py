@@ -35,6 +35,12 @@ INITIAL_CASH = 5_000_000
 DEFAULT_DAYS = 90
 DATA_DIR = Path("sim_data")
 
+# チャート右上のツールバーをシンプルにし、誤操作を防ぐ設定
+PLOTLY_CONFIG = {
+    "displaylogo": False,
+    "modeBarButtonsToRemove": ["select2d", "lasso2d", "autoScale2d"],
+}
+
 # プルダウンからすぐ選べる主要銘柄プリセット
 PRESET_STOCKS = {
     "7203": "トヨタ自動車",
@@ -462,11 +468,19 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
     )
 
     fig.update_layout(
-        title=dict(text=title_label, font=dict(size=16)),
+        title=dict(text=title_label, font=dict(size=16), x=0, xanchor="left"),
         xaxis_rangeslider_visible=False,
-        height=400,
-        margin=dict(l=10, r=10, t=45, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        height=430,
+        margin=dict(l=10, r=10, t=55, b=55),
+        # 凡例（表示/非表示切替）をチャート下部に配置し、右上のズーム・パン機能と重ならないように分離
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.15,
+            xanchor="center",
+            x=0.5,
+            bgcolor="rgba(255, 255, 255, 0.8)",
+        ),
         yaxis=dict(tickformat=",", title="株価 (円)"),
         hovermode="x unified",
     )
@@ -659,7 +673,7 @@ def render_ranking_section(current_display_name: str = "") -> None:
 
     # 比較棒グラフ
     if len(rank_df) >= 2:
-        st.plotly_chart(build_ranking_bar_chart(rank_df), use_container_width=True)
+        st.plotly_chart(build_ranking_bar_chart(rank_df), use_container_width=True, config=PLOTLY_CONFIG)
 
 
 # ==============================================================================
@@ -1263,7 +1277,7 @@ def main() -> None:
                     p4.metric("安値", f"¥{stock_res['low']:,.1f}")
 
                     fig = build_candlestick_chart(stock_res["df"], f"{disp_name}（{stock_res['code']}）株価チャート")
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG)
 
         with col_order:
             st.subheader("2. 売買注文を出す")
@@ -1370,7 +1384,11 @@ def main() -> None:
     with tab_portfolio:
         st.subheader("総資産の推移グラフ")
         if data.get("history"):
-            st.plotly_chart(build_asset_history_chart(data["history"], int(initial_cash)), use_container_width=True)
+            st.plotly_chart(
+                build_asset_history_chart(data["history"], int(initial_cash)),
+                use_container_width=True,
+                config=PLOTLY_CONFIG,
+            )
 
         st.subheader("保有銘柄一覧（リアルタイム評価）")
         if not held_codes:
