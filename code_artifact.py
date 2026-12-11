@@ -931,6 +931,39 @@ def main() -> None:
                         else:
                             st.error("半角数字4桁で入力してください。")
 
+            with st.expander("✏️ チーム名（班名）を変更する"):
+                renamed_team = st.text_input(
+                    "新しいチーム名",
+                    value=data["display_name"],
+                    key=f"rename_team_input_{st.session_state.current_account_id}",
+                    placeholder="例: 1年A組_株式会社〇〇",
+                )
+                if st.button(
+                    "チーム名を変更する",
+                    use_container_width=True,
+                    key=f"btn_rename_team_{st.session_state.current_account_id}",
+                ):
+                    clean_new_name = renamed_team.strip()
+                    if not clean_new_name:
+                        st.error("チーム名を入力してください。")
+                    elif clean_new_name == data["display_name"]:
+                        st.info("現在と同じチーム名です。")
+                    else:
+                        new_acc_id = sanitize_account_id(clean_new_name)
+                        cur_acc_id = st.session_state.current_account_id
+                        if new_acc_id != cur_acc_id and get_account_path(new_acc_id).exists():
+                            st.error("同じ名前のチームがすでに存在します。別の名前を入力してください。")
+                        else:
+                            data["display_name"] = clean_new_name
+                            save_account_data(new_acc_id, data)
+                            if new_acc_id != cur_acc_id:
+                                delete_account_data(cur_acc_id)
+                                st.session_state.unlocked_accounts.discard(cur_acc_id)
+                                st.session_state.unlocked_accounts.add(new_acc_id)
+                                st.session_state.current_account_id = new_acc_id
+                            st.toast(f"チーム名を「{clean_new_name}」に変更しました！", icon="✏️")
+                            st.rerun()
+
             st.divider()
             st.subheader("💾 データの保存・復元（重要）")
             st.caption("クラウドサーバー再起動に備え、授業の終わりにJSON保存をおすすめします。")
@@ -1580,6 +1613,10 @@ def main() -> None:
                 def _set_shares_preset(target_val: int) -> None:
                     st.session_state[shares_key] = max(1, min(max(1, max_shares), target_val))
 
+                def _adjust_shares_delta(delta: int) -> None:
+                    cur_val = int(st.session_state.get(shares_key, default_shares))
+                    st.session_state[shares_key] = max(1, min(max(1, max_shares), cur_val + delta))
+
                 if is_buy:
                     b_c1, b_c2, b_c3 = st.columns(3)
                     shares_1m = int(1_000_000 // unit_price_jpy) if unit_price_jpy > 0 else 0
@@ -1643,6 +1680,28 @@ def main() -> None:
                     step=1,
                     key=shares_key,
                 )
+
+                step10_c1, step10_c2 = st.columns(2)
+                with step10_c1:
+                    st.button(
+                        "➖ 10株",
+                        key=f"btn_minus10_{code_str}_{'buy' if is_buy else 'sell'}",
+                        disabled=is_expired or max_shares <= 0 or int(shares_input) <= 1,
+                        use_container_width=True,
+                        on_click=_adjust_shares_delta,
+                        args=(-10,),
+                        help="注文株数を10株減らします",
+                    )
+                with step10_c2:
+                    st.button(
+                        "➕ 10株",
+                        key=f"btn_plus10_{code_str}_{'buy' if is_buy else 'sell'}",
+                        disabled=is_expired or max_shares <= 0 or int(shares_input) >= max_shares,
+                        use_container_width=True,
+                        on_click=_adjust_shares_delta,
+                        args=(10,),
+                        help="注文株数を10株増やします",
+                    )
 
                 est_total = unit_price_jpy * shares_input
                 st.metric("概算約定金額（円換算・手数料無料）", f"¥{round(est_total):,}")
@@ -1815,14 +1874,43 @@ def main() -> None:
                     delta=f"含み損益 {sell_info['pl']:+,.0f}円 ({sell_info['pl_pct']:+.2f}%)",
                 )
             with q_col2:
+                q_shares_key = f"portfolio_quick_sell_shares_{sell_code}"
+                if q_shares_key not in st.session_state:
+                    st.session_state[q_shares_key] = owned_s
+                else:
+                    st.session_state[q_shares_key] = max(1, min(max(1, owned_s), int(st.session_state[q_shares_key])))
+
+                def _adjust_quick_sell_delta(delta: int) -> None:
+                    cur_v = int(st.session_state.get(q_shares_key, owned_s))
+                    st.session_state[q_shares_key] = max(1, min(max(1, owned_s), cur_v + delta))
+
                 quick_sell_shares = st.number_input(
                     f"売却株数（最大 {owned_s:,}株）",
                     min_value=1,
                     max_value=max(1, owned_s),
-                    value=owned_s,
                     step=1,
-                    key=f"portfolio_quick_sell_shares_{sell_code}",
+                    key=q_shares_key,
                 )
+
+                qs_c1, qs_c2 = st.columns(2)
+                with qs_c1:
+                    st.button(
+                        "➖ 10株",
+                        key=f"btn_qs_minus10_{sell_code}",
+                        disabled=is_expired or owned_s <= 0 or int(quick_sell_shares) <= 1,
+                        use_container_width=True,
+                        on_click=_adjust_quick_sell_delta,
+                        args=(-10,),
+                    )
+                with qs_c2:
+                    st.button(
+                        "➕ 10株",
+                        key=f"btn_qs_plus10_{sell_code}",
+                        disabled=is_expired or owned_s <= 0 or int(quick_sell_shares) >= owned_s,
+                        use_container_width=True,
+                        on_click=_adjust_quick_sell_delta,
+                        args=(10,),
+                    )
             with q_col3:
                 quick_est_total = cur_sell_p * quick_sell_shares
                 st.metric("売却予定金額（手数料無料）", f"¥{round(quick_est_total):,}")
