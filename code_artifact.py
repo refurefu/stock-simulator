@@ -8,6 +8,7 @@
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・暗証番号確認）搭載
 - 日本標準時（JST / UTC+9）完全対応版
 """
+import hashlib
 import io
 import json
 import re
@@ -319,6 +320,12 @@ def ensure_data_dir() -> None:
 def sanitize_account_id(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())
     return cleaned or "default_group"
+
+
+def make_auth_token(identifier: str, secret: str) -> str:
+    """ページ更新後もログイン状態を安全に維持するための検証トークンを生成する"""
+    raw = f"classroom_stock_sim_auth_v1:{identifier}:{secret}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
 
 
 def get_account_path(account_id: str) -> Path:
@@ -874,7 +881,14 @@ def main() -> None:
         st.header("🏫 授業アカウント・設定")
 
         existing_accounts = list_existing_accounts()
-        if "current_account_id" not in st.session_state or st.session_state.current_account_id not in existing_accounts:
+        qp_acc = str(st.query_params.get("acc", "")).strip()
+
+        if "current_account_id" not in st.session_state:
+            if qp_acc and qp_acc in existing_accounts:
+                st.session_state.current_account_id = qp_acc
+            else:
+                st.session_state.current_account_id = existing_accounts[0]
+        elif st.session_state.current_account_id not in existing_accounts:
             st.session_state.current_account_id = existing_accounts[0]
 
         selected_acc = st.selectbox(
@@ -882,7 +896,11 @@ def main() -> None:
             options=existing_accounts,
             index=existing_accounts.index(st.session_state.current_account_id),
         )
-        st.session_state.current_account_id = selected_acc
+        if selected_acc != st.session_state.current_account_id:
+            st.session_state.current_account_id = selected_acc
+            if "token" in st.query_params:
+                del st.query_params["token"]
+        st.query_params["acc"] = selected_acc
 
         with st.expander("➕ 新しい生徒・班を追加する"):
             new_acc_name = st.text_input("新しいクラス・班名", placeholder="例: 1年A組_2班")
@@ -905,10 +923,15 @@ def main() -> None:
                     save_account_data(acc_id, create_default_account_data(new_acc_name.strip(), new_acc_pin))
                     st.session_state.unlocked_accounts.add(acc_id)
                     st.session_state.current_account_id = acc_id
+                    st.query_params["acc"] = acc_id
+                    st.query_params["token"] = make_auth_token(acc_id, new_acc_pin)
                     st.rerun()
 
         data = load_account_data(st.session_state.current_account_id)
         account_pin = str(data.get("pin", "")).strip()
+        if account_pin and st.query_params.get("token") == make_auth_token(st.session_state.current_account_id, account_pin):
+            st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
+
         is_locked = bool(account_pin) and (st.session_state.current_account_id not in st.session_state.unlocked_accounts)
 
         if is_locked:
@@ -917,6 +940,8 @@ def main() -> None:
             if account_pin:
                 if st.button("🔒 この班をロックする", use_container_width=True):
                     st.session_state.unlocked_accounts.discard(st.session_state.current_account_id)
+                    if "token" in st.query_params:
+                        del st.query_params["token"]
                     st.rerun()
             else:
                 with st.expander("🔑 暗証番号（4桁）を新しく設定"):
@@ -926,6 +951,7 @@ def main() -> None:
                             data["pin"] = set_pin_val
                             save_account_data(st.session_state.current_account_id, data)
                             st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
+                            st.query_params["token"] = make_auth_token(st.session_state.current_account_id, set_pin_val)
                             st.success("暗証番号を設定しました！")
                             st.rerun()
                         else:
@@ -961,6 +987,9 @@ def main() -> None:
                                 st.session_state.unlocked_accounts.discard(cur_acc_id)
                                 st.session_state.unlocked_accounts.add(new_acc_id)
                                 st.session_state.current_account_id = new_acc_id
+                                st.query_params["acc"] = new_acc_id
+                                if account_pin:
+                                    st.query_params["token"] = make_auth_token(new_acc_id, account_pin)
                             st.toast(f"チーム名を「{clean_new_name}」に変更しました！", icon="✏️")
                             st.rerun()
 
@@ -989,6 +1018,12 @@ def main() -> None:
                                 save_account_data(acc_id, restored)
                                 st.session_state.unlocked_accounts.add(acc_id)
                                 st.session_state.current_account_id = acc_id
+                                st.query_params["acc"] = acc_id
+                                restored_pin = str(restored.get("pin", "")).strip()
+                                if restored_pin:
+                                    st.query_params["token"] = make_auth_token(acc_id, restored_pin)
+                                elif "token" in st.query_params:
+                                    del st.query_params["token"]
                                 st.success("データを復元しました！")
                                 st.rerun()
                             else:
@@ -1057,6 +1092,9 @@ def main() -> None:
                         delete_account_data(st.session_state.current_account_id)
                         remaining_accounts = list_existing_accounts()
                         st.session_state.current_account_id = remaining_accounts[0]
+                        st.query_params["acc"] = remaining_accounts[0]
+                        if "token" in st.query_params:
+                            del st.query_params["token"]
                         st.toast("班を削除しました。", icon="🗑️")
                         st.rerun()
 
@@ -1065,6 +1103,8 @@ def main() -> None:
             teacher_pw = load_teacher_password()
             if "teacher_unlocked" not in st.session_state:
                 st.session_state.teacher_unlocked = False
+            if teacher_pw and st.query_params.get("t_token") == make_auth_token("teacher", teacher_pw):
+                st.session_state.teacher_unlocked = True
 
             if not teacher_pw:
                 st.caption("最初に教員用パスワードを設定すると、全班の一括バックアップ・復元・成績CSV出力が使えます。")
@@ -1080,6 +1120,7 @@ def main() -> None:
                     else:
                         save_teacher_password(new_tpw.strip())
                         st.session_state.teacher_unlocked = True
+                        st.query_params["t_token"] = make_auth_token("teacher", new_tpw.strip())
                         st.success("教員用パスワードを設定しました！")
                         st.rerun()
 
@@ -1092,6 +1133,7 @@ def main() -> None:
                 if st.button("🔓 教員メニューを開く", use_container_width=True, key="btn_login_tpw"):
                     if entered_tpw == teacher_pw:
                         st.session_state.teacher_unlocked = True
+                        st.query_params["t_token"] = make_auth_token("teacher", teacher_pw)
                         st.rerun()
                     else:
                         st.error("教員用パスワードが違います。")
@@ -1214,6 +1256,8 @@ def main() -> None:
                 st.markdown("---")
                 if st.button("🔒 教員メニューをロックする", use_container_width=True, key="btn_lock_tpw"):
                     st.session_state.teacher_unlocked = False
+                    if "t_token" in st.query_params:
+                        del st.query_params["t_token"]
                     st.rerun()
 
     # --------------------------------------------------------------------------
@@ -1230,6 +1274,8 @@ def main() -> None:
                 if submitted:
                     if entered_pin == account_pin:
                         st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
+                        st.query_params["acc"] = st.session_state.current_account_id
+                        st.query_params["token"] = make_auth_token(st.session_state.current_account_id, account_pin)
                         st.rerun()
                     else:
                         st.error("暗証番号が違います。正しい数字4桁を入力してください。")
