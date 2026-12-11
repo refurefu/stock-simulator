@@ -789,11 +789,14 @@ def evaluate_investment_badges(
     held_codes: tuple[str, ...],
     total_asset: float,
     initial_cash: float,
+    latest_prices: dict[str, float] | None = None,
 ) -> list[dict]:
     """取引履歴・保有状況・お気に入り・総資産から投資スタイル・バッジ（称号）を判定する"""
     tx_list: list[dict] = data.get("transactions", [])
     favorites: list[str] = data.get("favorites", [])
+    portfolio: dict = data.get("portfolio", {})
     cash_val = float(data.get("cash", INITIAL_CASH))
+    price_map = latest_prices or {}
 
     buy_txs = [tx for tx in tx_list if tx.get("type") == "購入"]
     sell_txs = [tx for tx in tx_list if tx.get("type") == "売却"]
@@ -801,15 +804,29 @@ def evaluate_investment_badges(
     held_jp_count = sum(1 for c in held_codes if not is_us_stock(c))
     held_us_count = sum(1 for c in held_codes if is_us_stock(c))
 
-    # 移動平均取得単価を追跡し、売却時の確定損益（累計円）を算出
+    # 移動平均取得単価を追跡し、確定損益・押し目買い・損切り・ヒット銘柄を判定
     avg_cost_tracker: dict[str, tuple[int, float]] = {}
     realized_profit_total = 0.0
+    has_dip_buy = False
+    has_smart_stop_loss = False
+    has_hit_stock = False
+    trade_dates: set[str] = set()
+
     for tx in tx_list:
         c = str(tx.get("code", "")).strip()
         sh = int(tx.get("shares", 0))
         pr = float(tx.get("price", 0.0))
+        dt_day = str(tx.get("datetime", ""))[:10]
+        if len(dt_day) == 10:
+            trade_dates.add(dt_day)
+
+        raw_memo = str(tx.get("memo", ""))
+        cleaned_memo = re.sub(r"\[米国株.*?\]", "", raw_memo).strip()
+
         if tx.get("type") == "購入" and sh > 0:
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, 0.0))
+            if cur_sh > 0 and cur_avg > 0 and pr < cur_avg:
+                has_dip_buy = True
             new_sh = cur_sh + sh
             new_avg = ((cur_sh * cur_avg) + (sh * pr)) / new_sh
             avg_cost_tracker[c] = (new_sh, new_avg)
@@ -817,7 +834,27 @@ def evaluate_investment_badges(
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, pr))
             if cur_avg > 0:
                 realized_profit_total += (pr - cur_avg) * sh
+                if pr < cur_avg and cleaned_memo:
+                    has_smart_stop_loss = True
+                if (pr - cur_avg) / cur_avg >= 0.15:
+                    has_hit_stock = True
             avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
+
+    # 保有中銘柄の含み益率（+15%以上）および均等分散チェック
+    max_single_ratio = 0.0
+    for c in held_codes:
+        pos = portfolio.get(c, {})
+        sh = int(pos.get("shares", 0))
+        avg_p = float(pos.get("avg_price", 0.0))
+        cur_p = float(price_map.get(c, avg_p))
+        if avg_p > 0 and (cur_p - avg_p) / avg_p >= 0.15:
+            has_hit_stock = True
+        if total_asset > 0 and sh > 0:
+            ratio = (cur_p * sh) / total_asset
+            if ratio > max_single_ratio:
+                max_single_ratio = ratio
+
+    is_even_diversified = len(held_codes) >= 4 and total_asset > 0 and max_single_ratio <= 0.25
 
     today_d = today_jst()
     has_long_hold = False
@@ -846,7 +883,9 @@ def evaluate_investment_badges(
             user_memo_count += 1
 
     cash_ratio_pct = (cash_val / total_asset * 100.0) if total_asset > 0 else 100.0
+    stock_ratio_pct = 100.0 - cash_ratio_pct
     is_balanced_cash = len(held_codes) >= 3 and (25.0 <= cash_ratio_pct <= 50.0)
+    is_aggressive_invest = len(held_codes) >= 1 and stock_ratio_pct >= 75.0
     is_global_investor = held_jp_count >= 1 and held_us_count >= 1 and len(held_codes) >= 4
 
     growth_pct = ((total_asset - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0
@@ -858,6 +897,13 @@ def evaluate_investment_badges(
             "desc": "初めての株式購入を達成！",
             "condition": "株を1回以上購入する",
             "unlocked": len(buy_txs) >= 1,
+        },
+        {
+            "icon": "🌊",
+            "title": "継続は力なり",
+            "desc": "複数回の授業にわたって継続的に相場をチェックして売買！",
+            "condition": "3日以上の異なる日に売買取引を行う",
+            "unlocked": len(trade_dates) >= 3,
         },
         {
             "icon": "📝",
@@ -874,6 +920,27 @@ def evaluate_investment_badges(
             "unlocked": len(favorites) >= 5,
         },
         {
+            "icon": "📉",
+            "title": "押し目買いチャレンジャー",
+            "desc": "株価が下がったタイミングを狙って平均取得単価を下げる買い増しを実践！",
+            "condition": "保有中の銘柄を、平均取得単価より安い株価で追加購入する",
+            "unlocked": has_dip_buy,
+        },
+        {
+            "icon": "✂️",
+            "title": "損切り（ロスカット）の勇者",
+            "desc": "損失拡大を防ぐ勇気ある撤退と振り返りメモを実践！",
+            "condition": "買値より安い株価で売却（損切り）し、理由メモを記入する",
+            "unlocked": has_smart_stop_loss,
+        },
+        {
+            "icon": "⚖️",
+            "title": "リスク分散の鉄人",
+            "desc": "1社に偏らず、4社以上にバランスよく資産を配分！",
+            "condition": "4銘柄以上保有し、1社あたりの保有額を総資産の25%以下に抑える",
+            "unlocked": is_even_diversified,
+        },
+        {
             "icon": "🛡️",
             "title": "分散投資マスター",
             "desc": "6社以上に幅広く分散してリスクを徹底軽減！",
@@ -886,6 +953,13 @@ def evaluate_investment_badges(
             "desc": "複数銘柄に投資しつつ現金余力も絶妙にコントロール！",
             "condition": "3銘柄以上保有しつつ、現金比率を25%〜50%に保つ",
             "unlocked": is_balanced_cash,
+        },
+        {
+            "icon": "🔥",
+            "title": "積極運用プレイヤー",
+            "desc": "資金の75%以上を株式に投じて積極的にリターンを狙う！",
+            "condition": "株式の保有割合が総資産の75%以上（現金比率25%以下）になる",
+            "unlocked": is_aggressive_invest,
         },
         {
             "icon": "🌍",
@@ -907,6 +981,13 @@ def evaluate_investment_badges(
             "desc": "米国市場の複数の成長企業に本格投資！",
             "condition": "米国株を同時に4銘柄以上保有する",
             "unlocked": held_us_count >= 4,
+        },
+        {
+            "icon": "🚀",
+            "title": "ヒット銘柄ハンター",
+            "desc": "買値から＋15%以上値上がりするお宝銘柄を見事に発掘！",
+            "condition": "1銘柄で買値から＋15%以上の含み益または確定利益を出す",
+            "unlocked": has_hit_stock,
         },
         {
             "icon": "💰",
@@ -2189,7 +2270,7 @@ def main() -> None:
     with tab_portfolio:
         # 🏅 投資スタイル・バッジ（称号）セクション
         st.subheader("🏅 獲得した投資スタイル・バッジ（称号）")
-        all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash)
+        all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash, latest_prices)
         unlocked_badges = [b for b in all_badges if b["unlocked"]]
 
         if not unlocked_badges:
