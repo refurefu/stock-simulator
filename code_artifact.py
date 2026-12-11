@@ -6,6 +6,7 @@
 - 初期資金 5,000,000円（500万円）、運用期間 3ヶ月（90日間）の自由売買
 - 班の作成時の数字4桁暗証番号設定 ＆ 班切り替え・削除時のロック認証機能
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・暗証番号確認）搭載
+- 2〜4社の値動き比較チャート ＆ 投資スタイル・バッジ（称号）自動判定機能搭載
 - 日本標準時（JST / UTC+9）完全対応版
 """
 import hashlib
@@ -708,6 +709,185 @@ def build_portfolio_donut_chart(cash: float, held_items: list[dict], total_asset
     return fig
 
 
+def build_comparison_chart(series_list: list[dict], period_label: str) -> go.Figure:
+    """複数企業の株価変化率（%）を基準日=0%として重ねて比較する折れ線グラフを作成する"""
+    all_dates: set[str] = set()
+    for item in series_list:
+        all_dates.update(item["pct_map"].keys())
+    sorted_dates = sorted(all_dates)
+
+    palette = ["#2563eb", "#10b981", "#f59e0b", "#ec4899"]
+    fig = go.Figure()
+
+    for idx, item in enumerate(series_list):
+        pct_map = item["pct_map"]
+        y_vals = [pct_map.get(d, None) for d in sorted_dates]
+        latest_pct = item["latest_pct"]
+        color = palette[idx % len(palette)]
+        fig.add_trace(
+            go.Scatter(
+                x=sorted_dates,
+                y=y_vals,
+                mode="lines",
+                name=f"{item['name']} ({item['code']}) [{latest_pct:+.2f}%]",
+                line=dict(color=color, width=2.6),
+                connectgaps=True,
+            )
+        )
+
+    fig.add_hline(
+        y=0,
+        line_dash="dash",
+        line_color="#94a3b8",
+        annotation_text="基準日 (0%)",
+        annotation_position="top left",
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=f"株価変化率（％）の比較チャート【{period_label}】",
+            font=dict(size=15),
+            x=0,
+            xanchor="left",
+            y=0.98,
+            yanchor="top",
+        ),
+        height=430,
+        margin=dict(l=10, r=10, t=85, b=35),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
+        ),
+        yaxis=dict(ticksuffix="%", tickformat="+.1f", title="期間内の変化率 (%)"),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def evaluate_investment_badges(
+    data: dict,
+    held_codes: tuple[str, ...],
+    total_asset: float,
+    initial_cash: float,
+) -> list[dict]:
+    """取引履歴・保有状況・総資産から投資スタイル・バッジ（称号）を判定する"""
+    tx_list: list[dict] = data.get("transactions", [])
+    buy_txs = [tx for tx in tx_list if tx.get("type") == "購入"]
+    sell_txs = [tx for tx in tx_list if tx.get("type") == "売却"]
+
+    # 過去または現在に扱った全銘柄コード
+    all_traded_codes = {str(tx.get("code", "")).strip() for tx in tx_list if tx.get("code")} | set(held_codes)
+    has_jp = any(not is_us_stock(c) for c in all_traded_codes)
+    has_us = any(is_us_stock(c) for c in all_traded_codes)
+
+    # 売却による確定利益の有無を移動平均原価法でチェック
+    avg_cost_tracker: dict[str, tuple[int, float]] = {}
+    has_realized_profit = False
+    for tx in tx_list:
+        c = str(tx.get("code", "")).strip()
+        sh = int(tx.get("shares", 0))
+        pr = float(tx.get("price", 0.0))
+        if tx.get("type") == "購入" and sh > 0:
+            cur_sh, cur_avg = avg_cost_tracker.get(c, (0, 0.0))
+            new_sh = cur_sh + sh
+            new_avg = ((cur_sh * cur_avg) + (sh * pr)) / new_sh
+            avg_cost_tracker[c] = (new_sh, new_avg)
+        elif tx.get("type") == "売却" and sh > 0:
+            cur_sh, cur_avg = avg_cost_tracker.get(c, (0, pr))
+            if pr > cur_avg and cur_avg > 0:
+                has_realized_profit = True
+            avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
+
+    # 保有日数チェック（7日以上じっくり保有しているか）
+    today_d = today_jst()
+    has_long_hold = False
+    if held_codes:
+        first_buy_date_by_code: dict[str, date] = {}
+        for tx in buy_txs:
+            c = str(tx.get("code", "")).strip()
+            dt_raw = str(tx.get("datetime", ""))[:10]
+            try:
+                d_obj = date.fromisoformat(dt_raw)
+                if c not in first_buy_date_by_code or d_obj < first_buy_date_by_code[c]:
+                    first_buy_date_by_code[c] = d_obj
+            except Exception:
+                pass
+        for c in held_codes:
+            if c in first_buy_date_by_code and (today_d - first_buy_date_by_code[c]).days >= 7:
+                has_long_hold = True
+                break
+
+    # メモ記入率チェック
+    memo_filled_count = sum(1 for tx in tx_list if str(tx.get("memo", "")).strip())
+    is_research_master = len(tx_list) >= 3 and memo_filled_count == len(tx_list)
+
+    # 資産増加率
+    growth_pct = ((total_asset - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0
+
+    badges = [
+        {
+            "icon": "🌱",
+            "title": "投資家デビュー",
+            "desc": "初めての株式購入を達成！",
+            "condition": "株を1回以上購入する",
+            "unlocked": len(buy_txs) >= 1,
+        },
+        {
+            "icon": "🛡️",
+            "title": "分散投資マスター",
+            "desc": "4社以上に分散してリスクを軽減！",
+            "condition": "同時に4銘柄以上を保有する",
+            "unlocked": len(held_codes) >= 4,
+        },
+        {
+            "icon": "🌍",
+            "title": "グローバル投資家",
+            "desc": "日本株と米国株の両方に挑戦！",
+            "condition": "日本株と米国株の両方を取引・保有する",
+            "unlocked": has_jp and has_us,
+        },
+        {
+            "icon": "💰",
+            "title": "利益確定ハンター",
+            "desc": "買値より高く売却して利益を確定！",
+            "condition": "売却取引でプラスの確定利益を出す",
+            "unlocked": has_realized_profit,
+        },
+        {
+            "icon": "💎",
+            "title": "ガチホ（長期保有）職人",
+            "desc": "目先の値動きに動じず7日以上じっくり保有！",
+            "condition": "購入した銘柄を7日以上保有し続ける",
+            "unlocked": has_long_hold,
+        },
+        {
+            "icon": "⚡",
+            "title": "アクティブトレーダー",
+            "desc": "市場のチャンスを捉えて積極的に売買！",
+            "condition": "売買の合計回数が8回以上に達する",
+            "unlocked": len(tx_list) >= 8,
+        },
+        {
+            "icon": "📝",
+            "title": "リサーチの達人",
+            "desc": "すべての売買に根拠（メモ）を記録！",
+            "condition": "3回以上取引し、すべてに投資理由メモを記入する",
+            "unlocked": is_research_master,
+        },
+        {
+            "icon": "🏆",
+            "title": "資産増加チャンピオン",
+            "desc": "初期資金500万円から＋3%以上の資産増を達成！",
+            "condition": "総資産が515万円（+3.0%）以上になる",
+            "unlocked": growth_pct >= 3.0,
+        },
+    ]
+    return badges
+
+
 def compute_class_ranking() -> pd.DataFrame:
     """全班の最新株価に基づく総資産・損益率を計算し、順位付きDataFrameを返す"""
     account_ids = list_existing_accounts()
@@ -875,575 +1055,16 @@ def main() -> None:
         st.session_state.unlocked_accounts = set()
 
     # --------------------------------------------------------------------------
-    # サイドバー：生徒・班アカウント管理 ＆ パスワードロック ＆ バックアップ
+    # メイン5タブ
     # --------------------------------------------------------------------------
-    with st.sidebar:
-        st.header("🏫 授業アカウント・設定")
-
-        existing_accounts = list_existing_accounts()
-        qp_acc = str(st.query_params.get("acc", "")).strip()
-
-        if "current_account_id" not in st.session_state:
-            if qp_acc and qp_acc in existing_accounts:
-                st.session_state.current_account_id = qp_acc
-            else:
-                st.session_state.current_account_id = existing_accounts[0]
-        elif st.session_state.current_account_id not in existing_accounts:
-            st.session_state.current_account_id = existing_accounts[0]
-
-        team_filter = st.text_input(
-            f"🔍 チームを検索（全{len(existing_accounts)}チーム）",
-            placeholder="例: 1年A組、3班、チーム名の一部",
-            key="sidebar_team_filter",
-        ).strip()
-
-        if team_filter:
-            filtered_accounts = [
-                acc for acc in existing_accounts if team_filter.lower() in acc.lower()
-            ]
-            if not filtered_accounts:
-                st.caption("⚠️ 一致するチームが見つかりません。")
-                filtered_accounts = existing_accounts
-            elif st.session_state.current_account_id not in filtered_accounts:
-                st.session_state.current_account_id = filtered_accounts[0]
-                if "token" in st.query_params:
-                    del st.query_params["token"]
-        else:
-            filtered_accounts = existing_accounts
-
-        selected_acc = st.selectbox(
-            "生徒・班を選択",
-            options=filtered_accounts,
-            index=filtered_accounts.index(st.session_state.current_account_id),
-        )
-        if selected_acc != st.session_state.current_account_id:
-            st.session_state.current_account_id = selected_acc
-            if "token" in st.query_params:
-                del st.query_params["token"]
-        st.query_params["acc"] = selected_acc
-
-        with st.expander("➕ 新しい生徒・班を追加する"):
-            new_acc_name = st.text_input("新しいクラス・班名", placeholder="例: 1年A組_2班")
-            new_acc_pin = st.text_input(
-                "暗証番号（数字4桁）",
-                max_chars=4,
-                type="password",
-                placeholder="例: 1234",
-                help="班の切り替えや削除時に必要になります",
-            )
-            if st.button("新規作成して切り替え", use_container_width=True):
-                acc_id = sanitize_account_id(new_acc_name)
-                if not new_acc_name.strip():
-                    st.error("クラス・班名を入力してください。")
-                elif not re.fullmatch(r"\d{4}", new_acc_pin):
-                    st.error("暗証番号は半角数字4桁で入力してください。")
-                elif get_account_path(acc_id).exists():
-                    st.error("同じ名前の班がすでに存在します。")
-                else:
-                    save_account_data(acc_id, create_default_account_data(new_acc_name.strip(), new_acc_pin))
-                    st.session_state.unlocked_accounts.add(acc_id)
-                    st.session_state.current_account_id = acc_id
-                    st.query_params["acc"] = acc_id
-                    st.query_params["token"] = make_auth_token(acc_id, new_acc_pin)
-                    st.rerun()
-
-        data = load_account_data(st.session_state.current_account_id)
-        account_pin = str(data.get("pin", "")).strip()
-        if account_pin and st.query_params.get("token") == make_auth_token(st.session_state.current_account_id, account_pin):
-            st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
-
-        is_locked = bool(account_pin) and (st.session_state.current_account_id not in st.session_state.unlocked_accounts)
-
-        if is_locked:
-            st.warning("🔒 ロック中のためメニューを非表示にしています。右側の画面で4桁の暗証番号を入力してください。")
-        else:
-            st.info(
-                "🔖 **次回から探さずに開くコツ**\n\n"
-                "いま表示されているブラウザのURLを **ブックマーク（☆）** しておくと、"
-                "次回からはチーム検索も暗証番号入力も不要で直接このチームの画面が開きます！"
-            )
-            if account_pin:
-                if st.button("🔒 この班をロックする", use_container_width=True):
-                    st.session_state.unlocked_accounts.discard(st.session_state.current_account_id)
-                    if "token" in st.query_params:
-                        del st.query_params["token"]
-                    st.rerun()
-            else:
-                with st.expander("🔑 暗証番号（4桁）を新しく設定"):
-                    set_pin_val = st.text_input("数字4桁を入力", max_chars=4, type="password", key="set_new_pin")
-                    if st.button("暗証番号を保存", use_container_width=True):
-                        if re.fullmatch(r"\d{4}", set_pin_val):
-                            data["pin"] = set_pin_val
-                            save_account_data(st.session_state.current_account_id, data)
-                            st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
-                            st.query_params["token"] = make_auth_token(st.session_state.current_account_id, set_pin_val)
-                            st.success("暗証番号を設定しました！")
-                            st.rerun()
-                        else:
-                            st.error("半角数字4桁で入力してください。")
-
-            with st.expander("✏️ チーム名（班名）を変更する"):
-                renamed_team = st.text_input(
-                    "新しいチーム名",
-                    value=data["display_name"],
-                    key=f"rename_team_input_{st.session_state.current_account_id}",
-                    placeholder="例: 1年A組_株式会社〇〇",
-                )
-                if st.button(
-                    "チーム名を変更する",
-                    use_container_width=True,
-                    key=f"btn_rename_team_{st.session_state.current_account_id}",
-                ):
-                    clean_new_name = renamed_team.strip()
-                    if not clean_new_name:
-                        st.error("チーム名を入力してください。")
-                    elif clean_new_name == data["display_name"]:
-                        st.info("現在と同じチーム名です。")
-                    else:
-                        new_acc_id = sanitize_account_id(clean_new_name)
-                        cur_acc_id = st.session_state.current_account_id
-                        if new_acc_id != cur_acc_id and get_account_path(new_acc_id).exists():
-                            st.error("同じ名前のチームがすでに存在します。別の名前を入力してください。")
-                        else:
-                            data["display_name"] = clean_new_name
-                            save_account_data(new_acc_id, data)
-                            if new_acc_id != cur_acc_id:
-                                delete_account_data(cur_acc_id)
-                                st.session_state.unlocked_accounts.discard(cur_acc_id)
-                                st.session_state.unlocked_accounts.add(new_acc_id)
-                                st.session_state.current_account_id = new_acc_id
-                                st.query_params["acc"] = new_acc_id
-                                if account_pin:
-                                    st.query_params["token"] = make_auth_token(new_acc_id, account_pin)
-                            st.toast(f"チーム名を「{clean_new_name}」に変更しました！", icon="✏️")
-                            st.rerun()
-
-            st.divider()
-            st.subheader("💾 データの保存・復元（重要）")
-            st.caption("クラウドサーバー再起動に備え、授業の終わりにJSON保存をおすすめします。")
-
-            json_str = json.dumps(data, ensure_ascii=False, indent=2)
-            st.download_button(
-                label="📥 今日のデータを保存 (JSON)",
-                data=json_str.encode("utf-8"),
-                file_name=f"stock_sim_{st.session_state.current_account_id}_{today_jst().isoformat()}.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-
-            with st.expander("📂 保存したJSONから復元する"):
-                uploaded_backup = st.file_uploader("バックアップJSONを選択", type=["json"], key="backup_uploader")
-                if uploaded_backup is not None:
-                    if st.button("このファイルでデータを復元", type="primary", use_container_width=True):
-                        try:
-                            restored = json.loads(uploaded_backup.getvalue().decode("utf-8"))
-                            if isinstance(restored, dict) and "cash" in restored and "portfolio" in restored:
-                                disp = restored.get("display_name") or st.session_state.current_account_id
-                                acc_id = sanitize_account_id(disp)
-                                save_account_data(acc_id, restored)
-                                st.session_state.unlocked_accounts.add(acc_id)
-                                st.session_state.current_account_id = acc_id
-                                st.query_params["acc"] = acc_id
-                                restored_pin = str(restored.get("pin", "")).strip()
-                                if restored_pin:
-                                    st.query_params["token"] = make_auth_token(acc_id, restored_pin)
-                                elif "token" in st.query_params:
-                                    del st.query_params["token"]
-                                st.success("データを復元しました！")
-                                st.rerun()
-                            else:
-                                st.error("有効なバックアップファイルではありません。")
-                        except Exception as e:
-                            st.error(f"読み込みに失敗しました: {e}")
-
-            st.divider()
-            with st.expander("📅 運用期間設定（3ヶ月）"):
-                start_d = st.date_input("開始日", value=date.fromisoformat(data["start_date"]))
-                end_d = st.date_input("終了日", value=date.fromisoformat(data["end_date"]))
-                if st.button("期間を保存", use_container_width=True):
-                    data["start_date"] = start_d.isoformat()
-                    data["end_date"] = end_d.isoformat()
-                    save_account_data(st.session_state.current_account_id, data)
-                    st.success("期間を更新しました。")
-                    st.rerun()
-
-            with st.expander("⚠️ データ初期化・班の削除"):
-                st.caption("初期資金500万円・取引履歴ゼロの状態に戻します。")
-                reset_pin_input = (
-                    st.text_input(
-                        "確認用：暗証番号（4桁）",
-                        max_chars=4,
-                        type="password",
-                        key=f"reset_pin_{st.session_state.current_account_id}",
-                    )
-                    if account_pin
-                    else ""
-                )
-                if st.button("この班のデータをリセット", type="secondary", use_container_width=True):
-                    if account_pin and reset_pin_input != account_pin:
-                        st.error("暗証番号が一致しません。")
-                    else:
-                        fresh = create_default_account_data(data["display_name"], account_pin)
-                        save_account_data(st.session_state.current_account_id, fresh)
-                        st.toast("データをリセットしました。", icon="🔄")
-                        st.rerun()
-
-                st.markdown("---")
-                st.caption("間違えて作成した班や不要になった班をリストから完全に削除します。")
-                confirm_delete = st.checkbox(
-                    f"「{data['display_name']}」を完全に削除する",
-                    key=f"confirm_del_{st.session_state.current_account_id}",
-                )
-                del_pin_input = (
-                    st.text_input(
-                        "削除用：暗証番号（4桁）を入力",
-                        max_chars=4,
-                        type="password",
-                        key=f"del_pin_{st.session_state.current_account_id}",
-                    )
-                    if account_pin
-                    else ""
-                )
-                if st.button(
-                    "🗑️ この班を削除する",
-                    type="primary",
-                    disabled=not confirm_delete,
-                    use_container_width=True,
-                ):
-                    if account_pin and del_pin_input != account_pin:
-                        st.error("暗証番号が一致しないため削除できません。")
-                    else:
-                        st.session_state.unlocked_accounts.discard(st.session_state.current_account_id)
-                        delete_account_data(st.session_state.current_account_id)
-                        remaining_accounts = list_existing_accounts()
-                        st.session_state.current_account_id = remaining_accounts[0]
-                        st.query_params["acc"] = remaining_accounts[0]
-                        if "token" in st.query_params:
-                            del st.query_params["token"]
-                        st.toast("班を削除しました。", icon="🗑️")
-                        st.rerun()
-
-        st.divider()
-        with st.expander("👩‍🏫 教員用管理メニュー（一括保存・復元）"):
-            teacher_pw = load_teacher_password()
-            if "teacher_unlocked" not in st.session_state:
-                st.session_state.teacher_unlocked = False
-            if teacher_pw and st.query_params.get("t_token") == make_auth_token("teacher", teacher_pw):
-                st.session_state.teacher_unlocked = True
-
-            if not teacher_pw:
-                st.caption("最初に教員用パスワードを設定すると、全班の一括バックアップ・復元・成績CSV出力が使えます。")
-                new_tpw = st.text_input(
-                    "教員用パスワードを設定（4文字以上）",
-                    type="password",
-                    key="setup_teacher_pw",
-                    placeholder="例: 9999",
-                )
-                if st.button("教員用パスワードを登録", use_container_width=True, key="btn_setup_tpw"):
-                    if len(new_tpw.strip()) < 4:
-                        st.error("4文字以上のパスワードを入力してください。")
-                    else:
-                        save_teacher_password(new_tpw.strip())
-                        st.session_state.teacher_unlocked = True
-                        st.query_params["t_token"] = make_auth_token("teacher", new_tpw.strip())
-                        st.success("教員用パスワードを設定しました！")
-                        st.rerun()
-
-            elif not st.session_state.teacher_unlocked:
-                entered_tpw = st.text_input(
-                    "教員用パスワードを入力",
-                    type="password",
-                    key="login_teacher_pw",
-                )
-                if st.button("🔓 教員メニューを開く", use_container_width=True, key="btn_login_tpw"):
-                    if entered_tpw == teacher_pw:
-                        st.session_state.teacher_unlocked = True
-                        st.query_params["t_token"] = make_auth_token("teacher", teacher_pw)
-                        st.rerun()
-                    else:
-                        st.error("教員用パスワードが違います。")
-
-            else:
-                st.success("✅ 教員モード認証済み")
-
-                # 1. 全班一括バックアップ（ZIP）
-                zip_bytes, group_cnt = build_all_accounts_zip()
-                st.download_button(
-                    label=f"📦 全班一括バックアップ (ZIP / {group_cnt}班)",
-                    data=zip_bytes,
-                    file_name=f"class_all_groups_backup_{now_jst().strftime('%Y%m%d_%H%M')}.zip",
-                    mime="application/zip",
-                    type="primary",
-                    use_container_width=True,
-                )
-
-                # 2. 全班の成績評価用CSV出力
-                rank_df_export = compute_class_ranking()
-                if not rank_df_export.empty:
-                    csv_export_df = rank_df_export[
-                        [
-                            "rank_num",
-                            "display_name",
-                            "total_asset",
-                            "cash",
-                            "stock_value",
-                            "profit_loss",
-                            "profit_rate",
-                            "holdings_count",
-                            "tx_count",
-                        ]
-                    ].rename(
-                        columns={
-                            "rank_num": "順位",
-                            "display_name": "クラス・班名",
-                            "total_asset": "総資産(円)",
-                            "cash": "現金残高(円)",
-                            "stock_value": "保有株式評価額(円)",
-                            "profit_loss": "通算損益(円)",
-                            "profit_rate": "通算損益率(%)",
-                            "holdings_count": "保有銘柄数",
-                            "tx_count": "取引回数",
-                        }
-                    )
-                    csv_export_df["通算損益率(%)"] = csv_export_df["通算損益率(%)"].map(lambda x: f"{x:.2f}")
-                    all_csv_bytes = ("\ufeff" + csv_export_df.to_csv(index=False)).encode("utf-8")
-                    st.download_button(
-                        label="📊 全班の成績一覧CSVを出力",
-                        data=all_csv_bytes,
-                        file_name=f"クラス全員成績一覧_{today_jst().isoformat()}.csv",
-                        mime="text/csv",
-                        use_container_width=True,
-                    )
-
-                st.markdown("---")
-                # 3. 各班の暗証番号（4桁）一覧確認・再設定
-                st.markdown("**🔑 各班の暗証番号（4桁）確認・再設定**")
-                st.caption("生徒が暗証番号を忘れた場合は、以下の一覧から確認または再設定できます。")
-                pin_rows = []
-                for acc_id in list_existing_accounts():
-                    acc_d = load_account_data(acc_id)
-                    p_val = str(acc_d.get("pin", "")).strip()
-                    pin_rows.append(
-                        {
-                            "クラス・班名": acc_d.get("display_name", acc_id),
-                            "暗証番号": p_val if p_val else "未設定",
-                        }
-                    )
-                st.dataframe(pd.DataFrame(pin_rows), use_container_width=True, hide_index=True)
-
-                target_pin_acc = st.selectbox(
-                    "暗証番号を変更する班",
-                    options=list_existing_accounts(),
-                    key="teacher_edit_pin_acc",
-                )
-                new_pin_by_teacher = st.text_input(
-                    "新しい数字4桁（空欄でロック解除）",
-                    max_chars=4,
-                    key="teacher_new_pin_val",
-                    placeholder="例: 1234",
-                )
-                if st.button("暗証番号を更新する", use_container_width=True, key="btn_teacher_update_pin"):
-                    cleaned_p = new_pin_by_teacher.strip()
-                    if cleaned_p and not re.fullmatch(r"\d{4}", cleaned_p):
-                        st.error("半角数字4桁、または空欄を入力してください。")
-                    else:
-                        t_data = load_account_data(target_pin_acc)
-                        t_data["pin"] = cleaned_p
-                        save_account_data(target_pin_acc, t_data)
-                        if not cleaned_p:
-                            st.session_state.unlocked_accounts.add(target_pin_acc)
-                        st.success(f"「{t_data.get('display_name', target_pin_acc)}」の暗証番号を更新しました！")
-                        st.rerun()
-
-                st.markdown("---")
-                # 4. 各班のチーム名（班名）変更
-                st.markdown("**✏️ 各班のチーム名（班名）変更**")
-                st.caption("生徒が入力ミスをした場合や、後から班名を変更したい場合に修正できます。")
-                target_rename_acc = st.selectbox(
-                    "チーム名を変更する班",
-                    options=list_existing_accounts(),
-                    key="teacher_rename_acc",
-                )
-                target_rename_data = load_account_data(target_rename_acc)
-                new_team_name_by_teacher = st.text_input(
-                    "新しいチーム名",
-                    value=target_rename_data.get("display_name", target_rename_acc),
-                    key=f"teacher_new_team_name_{target_rename_acc}",
-                    placeholder="例: 1年A組_2班",
-                )
-                if st.button("チーム名を変更する", use_container_width=True, key="btn_teacher_rename_team"):
-                    clean_t_name = new_team_name_by_teacher.strip()
-                    if not clean_t_name:
-                        st.error("新しいチーム名を入力してください。")
-                    elif clean_t_name == target_rename_data.get("display_name"):
-                        st.info("現在と同じチーム名です。")
-                    else:
-                        new_t_acc_id = sanitize_account_id(clean_t_name)
-                        if new_t_acc_id != target_rename_acc and get_account_path(new_t_acc_id).exists():
-                            st.error("同じ名前のチームがすでに存在します。別の名前を入力してください。")
-                        else:
-                            old_disp_name = target_rename_data.get("display_name", target_rename_acc)
-                            target_rename_data["display_name"] = clean_t_name
-                            save_account_data(new_t_acc_id, target_rename_data)
-                            if new_t_acc_id != target_rename_acc:
-                                delete_account_data(target_rename_acc)
-                                if target_rename_acc in st.session_state.unlocked_accounts:
-                                    st.session_state.unlocked_accounts.discard(target_rename_acc)
-                                    st.session_state.unlocked_accounts.add(new_t_acc_id)
-                                if st.session_state.current_account_id == target_rename_acc:
-                                    st.session_state.current_account_id = new_t_acc_id
-                                    st.query_params["acc"] = new_t_acc_id
-                                    t_pin_val = str(target_rename_data.get("pin", "")).strip()
-                                    if t_pin_val:
-                                        st.query_params["token"] = make_auth_token(new_t_acc_id, t_pin_val)
-                            st.success(f"「{old_disp_name}」を「{clean_t_name}」に変更しました！")
-                            st.rerun()
-
-                st.markdown("---")
-                # 5. ZIPから全班一括復元
-                st.caption("サーバー再起動時は、保存したZIPから全班を一括復元できます。")
-                uploaded_zip = st.file_uploader(
-                    "一括バックアップZIPを選択",
-                    type=["zip"],
-                    key="teacher_zip_uploader",
-                )
-                if uploaded_zip is not None:
-                    if st.button("📂 ZIPから全班を一括復元する", use_container_width=True, key="btn_restore_zip"):
-                        try:
-                            cnt = restore_all_accounts_from_zip(uploaded_zip.getvalue())
-                            if cnt > 0:
-                                existing_after = list_existing_accounts()
-                                if st.session_state.current_account_id not in existing_after:
-                                    st.session_state.current_account_id = existing_after[0]
-                                st.success(f"{cnt} 班分のデータを一括復元しました！")
-                                st.rerun()
-                            else:
-                                st.error("ZIP内に有効な班データが見つかりませんでした。")
-                        except Exception as e:
-                            st.error(f"ZIPの復元に失敗しました: {e}")
-
-                st.markdown("---")
-                if st.button("🔒 教員メニューをロックする", use_container_width=True, key="btn_lock_tpw"):
-                    st.session_state.teacher_unlocked = False
-                    if "t_token" in st.query_params:
-                        del st.query_params["t_token"]
-                    st.rerun()
-
-    # --------------------------------------------------------------------------
-    # ロック中の場合はパスワード認証画面のみを表示して保護
-    # --------------------------------------------------------------------------
-    if is_locked:
-        st.title(f"🔒 {data['display_name']} のアカウント認証")
-        st.info("他の班からの誤操作・いたずら防止のため、班の作成時に設定した **4桁の暗証番号** を入力してください。")
-        col_auth, _ = st.columns([1, 1.5])
-        with col_auth:
-            with st.form(key=f"unlock_form_{st.session_state.current_account_id}"):
-                entered_pin = st.text_input("暗証番号（数字4桁）", max_chars=4, type="password")
-                submitted = st.form_submit_button("🔓 ロックを解除して開く", type="primary", use_container_width=True)
-                if submitted:
-                    if entered_pin == account_pin:
-                        st.session_state.unlocked_accounts.add(st.session_state.current_account_id)
-                        st.query_params["acc"] = st.session_state.current_account_id
-                        st.query_params["token"] = make_auth_token(st.session_state.current_account_id, account_pin)
-                        st.rerun()
-                    else:
-                        st.error("暗証番号が違います。正しい数字4桁を入力してください。")
-        st.divider()
-        with st.expander("🏆 クラス内ランキングを表示する（黒板・プロジェクター投影用）"):
-            render_ranking_section()
-        return
-
-    # --------------------------------------------------------------------------
-    # ヘッダー・最新株価更新ボタン
-    # --------------------------------------------------------------------------
-    usdjpy_rate = fetch_usdjpy_rate()
-    head_col1, head_col2 = st.columns([3.4, 1.0])
-    with head_col1:
-        st.title("📈 授業用 株式投資シミュレーター（日米・現実株価連動版）")
-        st.caption(
-            f"現在の選択中アカウント：**{data['display_name']}** ｜ 初期資金：500万円 ｜ "
-            f"為替レート：**1ドル = {usdjpy_rate:.2f}円** ｜ 取得時刻：{now_jst().strftime('%H:%M:%S')}（日本時間）"
-        )
-    with head_col2:
-        st.write("")
-        if st.button(
-            "🔄 最新株価に更新",
-            use_container_width=True,
-            help="チャートと保有銘柄の評価額・為替レートを最新に更新します",
-        ):
-            fetch_stock_data.clear()
-            fetch_latest_prices_batch.clear()
-            fetch_usdjpy_rate.clear()
-            st.toast("最新の現実株価と為替レートに更新しました！", icon="🔄")
-            st.rerun()
-
-    # --------------------------------------------------------------------------
-    # 保有銘柄の最新株価評価 ＆ 上部ダッシュボード
-    # --------------------------------------------------------------------------
-    portfolio: dict = data.get("portfolio", {})
-    held_codes = tuple(sorted([c for c, pos in portfolio.items() if pos.get("shares", 0) > 0]))
-    latest_prices = fetch_latest_prices_batch(held_codes) if held_codes else {}
-
-    stock_value = 0.0
-    for code, pos in portfolio.items():
-        shares = pos.get("shares", 0)
-        if shares > 0:
-            cur_p = latest_prices.get(code, pos.get("avg_price", 0.0))
-            stock_value += cur_p * shares
-
-    cash = float(data.get("cash", INITIAL_CASH))
-    initial_cash = float(data.get("initial_cash", INITIAL_CASH))
-    total_asset = cash + stock_value
-    profit_loss = total_asset - initial_cash
-    profit_rate = (profit_loss / initial_cash * 100.0) if initial_cash > 0 else 0.0
-
-    # 本日の資産評価スナップショットを自動記録（日本時間ベース）
-    today_obj = today_jst()
-    today_str = today_obj.isoformat()
-    history = data.get("history", [])
-    snapshot = {
-        "date": today_str,
-        "total_asset": round(total_asset),
-        "cash": round(cash),
-        "stock_value": round(stock_value),
-    }
-    if history and history[-1].get("date") == today_str:
-        if history[-1] != snapshot:
-            history[-1] = snapshot
-            data["history"] = history
-            save_account_data(st.session_state.current_account_id, data)
-    else:
-        history.append(snapshot)
-        data["history"] = history
-        save_account_data(st.session_state.current_account_id, data)
-
-    # 期間チェック（日本時間ベース）
-    end_date_obj = date.fromisoformat(data["end_date"])
-    remaining_days = (end_date_obj - today_obj).days
-    is_expired = remaining_days < 0
-
-    if is_expired:
-        st.warning("⏰ シミュレーション運用期間が終了しました！新規の売買はロックされています。「取引履歴・提出用CSV」タブから提出用ファイルを出力してください。")
-
-    # ダッシュボード4指標
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("総資産（現金＋株式）", f"¥{round(total_asset):,}", f"{profit_loss:+,.0f}円 ({profit_rate:+.2f}%)")
-    m2.metric("現金残高（買付余力）", f"¥{round(cash):,}")
-    m3.metric("保有株式 評価額", f"¥{round(stock_value):,}", f"保有銘柄数: {len(held_codes)}銘柄")
-    m4.metric(
-        "残り運用期間",
-        "期間終了" if is_expired else f"残り {remaining_days} 日",
-        f"{data['start_date']} ～ {data['end_date']}",
-        delta_color="off",
-    )
-
-    st.divider()
-
-    # --------------------------------------------------------------------------
-    # メイン4タブ
-    # --------------------------------------------------------------------------
-    tab_trade, tab_portfolio, tab_history, tab_ranking = st.tabs(
-        ["📊 現実チャート・株式売買", "💼 ポートフォリオ・資産推移", "📝 取引履歴・提出用CSV", "🏆 クラス内ランキング"]
+    tab_trade, tab_compare, tab_portfolio, tab_history, tab_ranking = st.tabs(
+        [
+            "📊 現実チャート・株式売買",
+            "🆚 企業比較チャート",
+            "💼 ポートフォリオ・資産推移",
+            "📝 取引履歴・提出用CSV",
+            "🏆 クラス内ランキング",
+        ]
     )
 
     # ==========================================================================
@@ -1891,9 +1512,159 @@ def main() -> None:
                             st.rerun()
 
     # ==========================================================================
-    # タブ2：ポートフォリオ・資産推移
+    # タブ2：企業比較チャート（2〜4社の値動き比較）
+    # ==========================================================================
+    with tab_compare:
+        st.subheader("🆚 2〜4社の値動き比較チャート（変化率％比較）")
+        st.caption(
+            "気になる企業を2〜4社選ぶと、基準日の株価を **0%** として「どの企業がどれだけ伸びたか（％）」を1つのグラフに重ねて比較できます。"
+        )
+
+        # プリセット・お気に入り・保有銘柄をまとめた選択候補リストを作成
+        candidate_codes: list[str] = []
+        seen_cand: set[str] = set()
+        for c in list(held_codes) + data.get("favorites", []) + list(PRESET_STOCKS.keys()) + list(US_PRESET_STOCKS.keys()):
+            if c not in seen_cand:
+                seen_cand.add(c)
+                candidate_codes.append(c)
+
+        candidate_options = [f"{c} : {resolve_japanese_company_name(c)}" for c in candidate_codes]
+        default_compare = [opt for opt in candidate_options if opt.startswith(("7203 :", "7267 :"))]
+        if len(default_compare) < 2 and len(candidate_options) >= 2:
+            default_compare = candidate_options[:2]
+
+        comp_c1, comp_c2 = st.columns([2.2, 1.0], gap="medium")
+        with comp_c1:
+            selected_compare_opts = st.multiselect(
+                "比較する企業を選択（2〜4社）",
+                options=candidate_options,
+                default=default_compare,
+                max_selections=4,
+                key="compare_stocks_multiselect",
+            )
+        with comp_c2:
+            extra_compare_codes_raw = st.text_input(
+                "リスト外のコードを直接追加（任意・カンマ区切り）",
+                placeholder="例: 6981, NVDA",
+                key="compare_extra_codes",
+            ).strip()
+
+        compare_period_map = {
+            "1ヶ月": "1mo",
+            "3ヶ月": "3mo",
+            "6ヶ月": "6mo",
+            "1年": "1y",
+            "3年": "3y",
+        }
+        comp_period_label = st.radio(
+            "比較する期間",
+            options=list(compare_period_map.keys()),
+            index=1,
+            horizontal=True,
+            key="compare_period_radio",
+        )
+        comp_period_val = compare_period_map[comp_period_label]
+
+        target_compare_codes: list[str] = []
+        for opt in selected_compare_opts:
+            c_part = opt.split(":")[0].strip().upper()
+            if c_part and c_part not in target_compare_codes:
+                target_compare_codes.append(c_part)
+
+        if extra_compare_codes_raw:
+            for token in re.split(r"[,、\s]+", extra_compare_codes_raw):
+                clean_tok = token.strip().upper().replace(".T", "")
+                if clean_tok and clean_tok not in target_compare_codes and len(target_compare_codes) < 4:
+                    target_compare_codes.append(clean_tok)
+
+        if len(target_compare_codes) < 2:
+            st.info("比較する企業を **2社以上** 選択すると、値動き比較グラフが表示されます。")
+        else:
+            series_list: list[dict] = []
+            error_messages: list[str] = []
+
+            with st.spinner("選択された企業の株価データを取得・比較計算中..."):
+                for c_code in target_compare_codes:
+                    res = fetch_stock_data(c_code, period=comp_period_val, interval="1d")
+                    if not res.get("ok"):
+                        error_messages.append(res.get("error", f"{c_code} のデータ取得に失敗しました。"))
+                        continue
+                    df_hist = res["df"]
+                    base_close = float(df_hist["Close"].iloc[0])
+                    if base_close <= 0:
+                        continue
+
+                    pct_map: dict[str, float] = {}
+                    for idx_dt, row_val in df_hist.iterrows():
+                        d_label = idx_dt.strftime("%Y/%m/%d")
+                        pct_map[d_label] = ((float(row_val["Close"]) / base_close) - 1.0) * 100.0
+
+                    latest_close = float(df_hist["Close"].iloc[-1])
+                    latest_pct = ((latest_close / base_close) - 1.0) * 100.0
+                    series_list.append(
+                        {
+                            "code": res["code"],
+                            "name": res["name"],
+                            "is_us": res.get("is_us", False),
+                            "base_close": base_close,
+                            "latest_close": latest_close,
+                            "latest_pct": latest_pct,
+                            "pct_map": pct_map,
+                        }
+                    )
+
+            for err_m in error_messages:
+                st.warning(err_m)
+
+            if len(series_list) >= 2:
+                comp_cols = st.columns(len(series_list))
+                for idx, item in enumerate(series_list):
+                    unit_sym = "$" if item["is_us"] else "¥"
+                    price_fmt = f"{unit_sym}{item['latest_close']:,.2f}" if item["is_us"] else f"{unit_sym}{item['latest_close']:,.1f}"
+                    with comp_cols[idx]:
+                        st.metric(
+                            label=f"{item['name']} ({item['code']})",
+                            value=price_fmt,
+                            delta=f"{comp_period_label}比 {item['latest_pct']:+.2f}%",
+                        )
+
+                comp_fig = build_comparison_chart(series_list, comp_period_label)
+                st.plotly_chart(comp_fig, use_container_width=True, config=PLOTLY_CONFIG)
+
+    # ==========================================================================
+    # タブ3：ポートフォリオ・資産推移
     # ==========================================================================
     with tab_portfolio:
+        # 🏅 投資スタイル・バッジ（称号）セクション
+        st.subheader("🏅 獲得した投資スタイル・バッジ（称号）")
+        all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash)
+        unlocked_badges = [b for b in all_badges if b["unlocked"]]
+
+        if not unlocked_badges:
+            st.info("まだバッジを獲得していません。まずは「現実チャート・株式売買」タブから1社購入して **🌱 投資家デビュー** を目指しましょう！")
+        else:
+            st.caption(f"現在 **{len(unlocked_badges)} / {len(all_badges)} 個** のバッジを獲得しています！")
+            for b_start in range(0, len(unlocked_badges), 4):
+                b_chunk = unlocked_badges[b_start : b_start + 4]
+                b_cols = st.columns(4)
+                for b_idx, badge in enumerate(b_chunk):
+                    with b_cols[b_idx]:
+                        st.success(f"**{badge['icon']} {badge['title']}**\n\n{badge['desc']}")
+
+        with st.expander("📋 全8種類のバッジ一覧と獲得条件を見る"):
+            badge_table_rows = [
+                {
+                    "状態": "✅ 獲得済み" if b["unlocked"] else "🔒 未獲得",
+                    "バッジ名": f"{b['icon']} {b['title']}",
+                    "獲得条件": b["condition"],
+                    "説明": b["desc"],
+                }
+                for b in all_badges
+            ]
+            st.dataframe(pd.DataFrame(badge_table_rows), use_container_width=True, hide_index=True)
+
+        st.divider()
+
         rows = []
         held_info_map: dict[str, dict] = {}
         for code in held_codes:
