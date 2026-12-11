@@ -891,10 +891,30 @@ def main() -> None:
         elif st.session_state.current_account_id not in existing_accounts:
             st.session_state.current_account_id = existing_accounts[0]
 
+        team_filter = st.text_input(
+            f"🔍 チームを検索（全{len(existing_accounts)}チーム）",
+            placeholder="例: 1年A組、3班、チーム名の一部",
+            key="sidebar_team_filter",
+        ).strip()
+
+        if team_filter:
+            filtered_accounts = [
+                acc for acc in existing_accounts if team_filter.lower() in acc.lower()
+            ]
+            if not filtered_accounts:
+                st.caption("⚠️ 一致するチームが見つかりません。")
+                filtered_accounts = existing_accounts
+            elif st.session_state.current_account_id not in filtered_accounts:
+                st.session_state.current_account_id = filtered_accounts[0]
+                if "token" in st.query_params:
+                    del st.query_params["token"]
+        else:
+            filtered_accounts = existing_accounts
+
         selected_acc = st.selectbox(
             "生徒・班を選択",
-            options=existing_accounts,
-            index=existing_accounts.index(st.session_state.current_account_id),
+            options=filtered_accounts,
+            index=filtered_accounts.index(st.session_state.current_account_id),
         )
         if selected_acc != st.session_state.current_account_id:
             st.session_state.current_account_id = selected_acc
@@ -937,6 +957,11 @@ def main() -> None:
         if is_locked:
             st.warning("🔒 ロック中のためメニューを非表示にしています。右側の画面で4桁の暗証番号を入力してください。")
         else:
+            st.info(
+                "🔖 **次回から探さずに開くコツ**\n\n"
+                "いま表示されているブラウザのURLを **ブックマーク（☆）** しておくと、"
+                "次回からはチーム検索も暗証番号入力も不要で直接このチームの画面が開きます！"
+            )
             if account_pin:
                 if st.button("🔒 この班をロックする", use_container_width=True):
                     st.session_state.unlocked_accounts.discard(st.session_state.current_account_id)
