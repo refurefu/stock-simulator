@@ -519,74 +519,6 @@ def fetch_latest_prices_batch(codes: tuple[str, ...]) -> dict[str, float]:
     return prices
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_stock_fundamentals(code: str) -> dict:
-    """企業の基礎指標（配当利回り・PER・PBR・時価総額）を取得する"""
-    clean_code = code.strip().upper().replace(".T", "")
-    us_flag = is_us_stock(clean_code)
-    ticker_symbol = clean_code if us_flag else f"{clean_code}.T"
-    news_url = (
-        f"https://finance.yahoo.co.jp/quote/{clean_code}/news"
-        if us_flag
-        else f"https://finance.yahoo.co.jp/quote/{clean_code}.T/news"
-    )
-
-    result = {
-        "dividend_yield": "―",
-        "per": "―",
-        "pbr": "―",
-        "market_cap": "―",
-        "news_url": news_url,
-    }
-
-    try:
-        info = yf.Ticker(ticker_symbol).info or {}
-
-        # 1. 配当利回り（%）
-        div_rate = info.get("dividendRate")
-        cur_p = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
-        if div_rate and cur_p and float(cur_p) > 0:
-            dy_pct = (float(div_rate) / float(cur_p)) * 100.0
-            result["dividend_yield"] = f"{dy_pct:.2f}%"
-        else:
-            raw_dy = info.get("dividendYield")
-            if raw_dy is not None and float(raw_dy) > 0:
-                dy_val = float(raw_dy)
-                dy_pct = dy_val if dy_val > 0.5 else dy_val * 100.0
-                result["dividend_yield"] = f"{dy_pct:.2f}%"
-            else:
-                result["dividend_yield"] = "0.00% (無配)"
-
-        # 2. PER（株価収益率）
-        pe = info.get("trailingPE") or info.get("forwardPE")
-        if pe is not None and float(pe) > 0:
-            result["per"] = f"{float(pe):.1f}倍"
-
-        # 3. PBR（株価純資産倍率）
-        pbr = info.get("priceToBook")
-        if pbr is not None and float(pbr) > 0:
-            result["pbr"] = f"{float(pbr):.2f}倍"
-
-        # 4. 時価総額
-        mcap = info.get("marketCap")
-        if mcap is not None and float(mcap) > 0:
-            mcap_val = float(mcap)
-            if us_flag:
-                if mcap_val >= 1e12:
-                    result["market_cap"] = f"約{mcap_val / 1e12:.2f}兆ドル"
-                elif mcap_val >= 1e8:
-                    result["market_cap"] = f"約{round(mcap_val / 1e8):,}億ドル"
-            else:
-                if mcap_val >= 1e12:
-                    result["market_cap"] = f"約{mcap_val / 1e12:.2f}兆円"
-                elif mcap_val >= 1e8:
-                    result["market_cap"] = f"約{round(mcap_val / 1e8):,}億円"
-    except Exception:
-        pass
-
-    return result
-
-
 # ==============================================================================
 # チャート描画（Plotly）
 # ==============================================================================
@@ -1576,22 +1508,17 @@ def main() -> None:
                         p3.metric("高値", f"¥{stock_res['high']:,.1f}")
                         p4.metric("安値", f"¥{stock_res['low']:,.1f}")
 
-                    # 企業の基礎指標（配当利回り・PER・PBR・時価総額）＆ニュースボタン
-                    fundamentals = fetch_stock_fundamentals(stock_res["code"])
-                    with st.container(border=True):
-                        f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([1.0, 1.0, 1.0, 1.2, 1.25])
-                        f_col1.metric("配当利回り", fundamentals["dividend_yield"])
-                        f_col2.metric("PER (割安目安)", fundamentals["per"])
-                        f_col3.metric("PBR", fundamentals["pbr"])
-                        f_col4.metric("時価総額", fundamentals["market_cap"])
-                        with f_col5:
-                            st.write("")
-                            st.link_button(
-                                "📰 最新ニュースを見る",
-                                fundamentals["news_url"],
-                                use_container_width=True,
-                            )
-                        st.caption("💡 企業分析ヒント：PERが低い（15倍以下が目安）ほど利益に対して割安、配当利回りが高いほど毎年もらえる配当金が多い傾向があります。")
+                    # 最新ニュースボタン（Yahoo!ファイナンス）
+                    news_url = (
+                        f"https://finance.yahoo.co.jp/quote/{stock_res['code']}/news"
+                        if res_is_us
+                        else f"https://finance.yahoo.co.jp/quote/{stock_res['code']}.T/news"
+                    )
+                    st.link_button(
+                        "📰 最新ニュースを見る（Yahoo!ファイナンス）",
+                        news_url,
+                        use_container_width=True,
+                    )
 
                     owned_pos = portfolio.get(stock_res["code"])
                     avg_buy_for_chart = None
