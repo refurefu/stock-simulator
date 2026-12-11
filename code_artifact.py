@@ -519,10 +519,83 @@ def fetch_latest_prices_batch(codes: tuple[str, ...]) -> dict[str, float]:
     return prices
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_stock_fundamentals(code: str) -> dict:
+    """企業の基礎指標（配当利回り・PER・PBR・時価総額）を取得する"""
+    clean_code = code.strip().upper().replace(".T", "")
+    us_flag = is_us_stock(clean_code)
+    ticker_symbol = clean_code if us_flag else f"{clean_code}.T"
+    news_url = (
+        f"https://finance.yahoo.co.jp/quote/{clean_code}/news"
+        if us_flag
+        else f"https://finance.yahoo.co.jp/quote/{clean_code}.T/news"
+    )
+
+    result = {
+        "dividend_yield": "―",
+        "per": "―",
+        "pbr": "―",
+        "market_cap": "―",
+        "news_url": news_url,
+    }
+
+    try:
+        info = yf.Ticker(ticker_symbol).info or {}
+
+        # 1. 配当利回り（%）
+        div_rate = info.get("dividendRate")
+        cur_p = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+        if div_rate and cur_p and float(cur_p) > 0:
+            dy_pct = (float(div_rate) / float(cur_p)) * 100.0
+            result["dividend_yield"] = f"{dy_pct:.2f}%"
+        else:
+            raw_dy = info.get("dividendYield")
+            if raw_dy is not None and float(raw_dy) > 0:
+                dy_val = float(raw_dy)
+                dy_pct = dy_val if dy_val > 0.5 else dy_val * 100.0
+                result["dividend_yield"] = f"{dy_pct:.2f}%"
+            else:
+                result["dividend_yield"] = "0.00% (無配)"
+
+        # 2. PER（株価収益率）
+        pe = info.get("trailingPE") or info.get("forwardPE")
+        if pe is not None and float(pe) > 0:
+            result["per"] = f"{float(pe):.1f}倍"
+
+        # 3. PBR（株価純資産倍率）
+        pbr = info.get("priceToBook")
+        if pbr is not None and float(pbr) > 0:
+            result["pbr"] = f"{float(pbr):.2f}倍"
+
+        # 4. 時価総額
+        mcap = info.get("marketCap")
+        if mcap is not None and float(mcap) > 0:
+            mcap_val = float(mcap)
+            if us_flag:
+                if mcap_val >= 1e12:
+                    result["market_cap"] = f"約{mcap_val / 1e12:.2f}兆ドル"
+                elif mcap_val >= 1e8:
+                    result["market_cap"] = f"約{round(mcap_val / 1e8):,}億ドル"
+            else:
+                if mcap_val >= 1e12:
+                    result["market_cap"] = f"約{mcap_val / 1e12:.2f}兆円"
+                elif mcap_val >= 1e8:
+                    result["market_cap"] = f"約{round(mcap_val / 1e8):,}億円"
+    except Exception:
+        pass
+
+    return result
+
+
 # ==============================================================================
 # チャート描画（Plotly）
 # ==============================================================================
-def build_candlestick_chart(df: pd.DataFrame, title_label: str, currency: str = "JPY") -> go.Figure:
+def build_candlestick_chart(
+    df: pd.DataFrame,
+    title_label: str,
+    currency: str = "JPY",
+    avg_buy_price: float | None = None,
+) -> go.Figure:
     plot_df = df.copy()
     plot_df["MA5"] = plot_df["Close"].rolling(window=5).mean()
     plot_df["MA20"] = plot_df["Close"].rolling(window=20).mean()
@@ -566,6 +639,24 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str, currency: str = 
             line=dict(color="#8b5cf6", width=1.6, dash="dot"),
         )
     )
+
+    # 保有中の銘柄であれば、平均取得単価（買値）の水平ラインを表示
+    if avg_buy_price is not None and avg_buy_price > 0:
+        buy_label = (
+            f"平均買値目安: ${avg_buy_price:,.2f}"
+            if currency == "USD"
+            else f"平均取得単価(買値): ¥{avg_buy_price:,.1f}"
+        )
+        fig.add_hline(
+            y=avg_buy_price,
+            line_dash="dash",
+            line_color="#0284c7",
+            line_width=2,
+            annotation_text=buy_label,
+            annotation_position="bottom left",
+            annotation_font=dict(color="#0369a1", size=12),
+            annotation_bgcolor="rgba(240, 249, 255, 0.88)",
+        )
 
     y_axis_cfg = (
         dict(tickprefix="$", tickformat=",.2f", title="株価 (USD $)")
@@ -619,6 +710,61 @@ def build_asset_history_chart(history: list[dict], initial_cash: int) -> go.Figu
         margin=dict(l=10, r=10, t=45, b=10),
         yaxis=dict(tickformat=",", title="金額 (円)"),
         hovermode="x unified",
+    )
+    return fig
+
+
+def build_portfolio_donut_chart(cash: float, held_items: list[dict], total_asset: float) -> go.Figure:
+    """現金と保有銘柄の資産構成比率を示すドーナツ円グラフを作成する"""
+    labels = ["現金（買付余力）"]
+    values = [max(0, round(cash))]
+    palette = [
+        "#94a3b8",  # 現金: グレー
+        "#2563eb",  # ブルー
+        "#10b981",  # エメラルド
+        "#f59e0b",  # アンバー
+        "#8b5cf6",  # パープル
+        "#ec4899",  # ピンク
+        "#06b6d4",  # シアン
+        "#f97316",  # オレンジ
+        "#14b8a6",  # ティール
+        "#6366f1",  # インディゴ
+    ]
+
+    for item in sorted(held_items, key=lambda x: x["eval_val"], reverse=True):
+        labels.append(f"{item['name']} ({item['code']})")
+        values.append(max(0, round(item["eval_val"])))
+
+    colors = [palette[i % len(palette)] for i in range(len(labels))]
+
+    fig = go.Figure(
+        data=[
+            go.Pie(
+                labels=labels,
+                values=values,
+                hole=0.55,
+                marker=dict(colors=colors, line=dict(color="#ffffff", width=2)),
+                textinfo="percent",
+                textposition="inside",
+                hovertemplate="%{label}<br>金額: ¥%{value:,}<br>構成比: %{percent}<extra></extra>",
+                sort=False,
+            )
+        ]
+    )
+    fig.update_layout(
+        title="資産構成割合（分散投資チェック）",
+        height=340,
+        margin=dict(l=10, r=10, t=45, b=10),
+        legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+        annotations=[
+            dict(
+                text=f"総資産<br><b>¥{round(total_asset):,}</b>",
+                x=0.5,
+                y=0.5,
+                font_size=13,
+                showarrow=False,
+            )
+        ],
     )
     return fig
 
@@ -1430,10 +1576,35 @@ def main() -> None:
                         p3.metric("高値", f"¥{stock_res['high']:,.1f}")
                         p4.metric("安値", f"¥{stock_res['low']:,.1f}")
 
+                    # 企業の基礎指標（配当利回り・PER・PBR・時価総額）＆ニュースボタン
+                    fundamentals = fetch_stock_fundamentals(stock_res["code"])
+                    with st.container(border=True):
+                        f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([1.0, 1.0, 1.0, 1.2, 1.25])
+                        f_col1.metric("配当利回り", fundamentals["dividend_yield"])
+                        f_col2.metric("PER (割安目安)", fundamentals["per"])
+                        f_col3.metric("PBR", fundamentals["pbr"])
+                        f_col4.metric("時価総額", fundamentals["market_cap"])
+                        with f_col5:
+                            st.write("")
+                            st.link_button(
+                                "📰 最新ニュースを見る",
+                                fundamentals["news_url"],
+                                use_container_width=True,
+                            )
+                        st.caption("💡 企業分析ヒント：PERが低い（15倍以下が目安）ほど利益に対して割安、配当利回りが高いほど毎年もらえる配当金が多い傾向があります。")
+
+                    owned_pos = portfolio.get(stock_res["code"])
+                    avg_buy_for_chart = None
+                    if owned_pos and int(owned_pos.get("shares", 0)) > 0:
+                        avg_jpy = float(owned_pos.get("avg_price", 0.0))
+                        if avg_jpy > 0:
+                            avg_buy_for_chart = (avg_jpy / usdjpy_rate) if res_is_us else avg_jpy
+
                     fig = build_candlestick_chart(
                         stock_res["df"],
                         f"{disp_name}（{stock_res['code']}）株価チャート",
                         currency="USD" if res_is_us else "JPY",
+                        avg_buy_price=avg_buy_for_chart,
                     )
                     st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG)
 
@@ -1468,12 +1639,82 @@ def main() -> None:
                     max_shares = owned_shares
                     st.caption(f"売却可能上限: **{max_shares:,} 株**")
 
+                shares_key = f"order_shares_{code_str}_{'buy' if is_buy else 'sell'}"
+                default_shares = (
+                    min(10, max(1, max_shares))
+                    if (res_is_us and max_shares > 0)
+                    else (min(100, max(1, max_shares)) if max_shares > 0 else 1)
+                )
+                if shares_key not in st.session_state:
+                    st.session_state[shares_key] = default_shares
+                else:
+                    st.session_state[shares_key] = max(1, min(max(1, max_shares), int(st.session_state[shares_key])))
+
+                def _set_shares_preset(target_val: int) -> None:
+                    st.session_state[shares_key] = max(1, min(max(1, max_shares), target_val))
+
+                if is_buy:
+                    b_c1, b_c2, b_c3 = st.columns(3)
+                    shares_1m = int(1_000_000 // unit_price_jpy) if unit_price_jpy > 0 else 0
+                    shares_half = int((cash * 0.5) // unit_price_jpy) if unit_price_jpy > 0 else 0
+                    with b_c1:
+                        st.button(
+                            "💵 100万円分",
+                            key=f"btn_1m_{code_str}",
+                            disabled=is_expired or max_shares <= 0 or shares_1m <= 0,
+                            use_container_width=True,
+                            on_click=_set_shares_preset,
+                            args=(shares_1m,),
+                            help=f"約100万円分（{min(max_shares, shares_1m):,}株）をセット",
+                        )
+                    with b_c2:
+                        st.button(
+                            "🌗 余力の半分",
+                            key=f"btn_half_{code_str}",
+                            disabled=is_expired or max_shares <= 0 or shares_half <= 0,
+                            use_container_width=True,
+                            on_click=_set_shares_preset,
+                            args=(shares_half,),
+                            help=f"買付余力の50%（{shares_half:,}株）をセット",
+                        )
+                    with b_c3:
+                        st.button(
+                            "🔥 MAX（全額）",
+                            key=f"btn_max_{code_str}",
+                            disabled=is_expired or max_shares <= 0,
+                            use_container_width=True,
+                            on_click=_set_shares_preset,
+                            args=(max_shares,),
+                            help=f"買付可能な最大株数（{max_shares:,}株）をセット",
+                        )
+                else:
+                    s_c1, s_c2 = st.columns(2)
+                    half_owned = max(1, owned_shares // 2)
+                    with s_c1:
+                        st.button(
+                            "🌗 保有の半分",
+                            key=f"btn_sell_half_{code_str}",
+                            disabled=is_expired or owned_shares <= 1,
+                            use_container_width=True,
+                            on_click=_set_shares_preset,
+                            args=(half_owned,),
+                        )
+                    with s_c2:
+                        st.button(
+                            "🔥 全株売却（MAX）",
+                            key=f"btn_sell_max_{code_str}",
+                            disabled=is_expired or owned_shares <= 0,
+                            use_container_width=True,
+                            on_click=_set_shares_preset,
+                            args=(owned_shares,),
+                        )
+
                 shares_input = st.number_input(
                     "注文株数（1株単位で購入可能）",
                     min_value=1,
                     max_value=max(1, max_shares),
-                    value=min(10, max(1, max_shares)) if (res_is_us and max_shares > 0) else (min(100, max(1, max_shares)) if max_shares > 0 else 1),
                     step=1,
+                    key=shares_key,
                 )
 
                 est_total = unit_price_jpy * shares_input
@@ -1552,51 +1793,73 @@ def main() -> None:
     # タブ2：ポートフォリオ・資産推移
     # ==========================================================================
     with tab_portfolio:
-        st.subheader("総資産の推移グラフ")
-        if data.get("history"):
+        rows = []
+        held_info_map: dict[str, dict] = {}
+        for code in held_codes:
+            pos = portfolio[code]
+            shares = int(pos["shares"])
+            avg_p = float(pos["avg_price"])
+            cur_p = float(latest_prices.get(code, avg_p))
+            eval_val = cur_p * shares
+            cost_val = avg_p * shares
+            pl = eval_val - cost_val
+            pl_pct = (pl / cost_val * 100.0) if cost_val > 0 else 0.0
+            name_str = pos.get("name") or resolve_japanese_company_name(code)
+            held_info_map[code] = {
+                "code": code,
+                "name": name_str,
+                "shares": shares,
+                "avg_p": avg_p,
+                "cur_p": cur_p,
+                "eval_val": eval_val,
+                "pl": pl,
+                "pl_pct": pl_pct,
+            }
+            rows.append(
+                {
+                    "市場": "🇺🇸 米国" if is_us_stock(code) else "🇯🇵 日本",
+                    "コード": code,
+                    "企業名": name_str,
+                    "保有株数": f"{shares:,}株",
+                    "平均取得単価(円)": f"¥{avg_p:,.1f}",
+                    "現在株価(円換算)": f"¥{cur_p:,.1f}",
+                    "評価額": f"¥{round(eval_val):,}",
+                    "含み損益": f"{pl:+,.0f}円 ({pl_pct:+.2f}%)",
+                }
+            )
+
+        g_col1, g_col2 = st.columns([1.3, 1.0], gap="medium")
+        with g_col1:
+            st.subheader("総資産の推移グラフ")
+            if data.get("history"):
+                st.plotly_chart(
+                    build_asset_history_chart(data["history"], int(initial_cash)),
+                    use_container_width=True,
+                    config=PLOTLY_CONFIG,
+                )
+
+        with g_col2:
+            st.subheader("資産構成グラフ")
             st.plotly_chart(
-                build_asset_history_chart(data["history"], int(initial_cash)),
+                build_portfolio_donut_chart(cash, list(held_info_map.values()), total_asset),
                 use_container_width=True,
                 config=PLOTLY_CONFIG,
             )
+            if not held_codes:
+                st.caption("💡 現在はすべて現金（100%）です。株を購入すると銘柄ごとの割合が表示されます。")
+            else:
+                max_ratio = max((item["eval_val"] / total_asset * 100.0) for item in held_info_map.values()) if total_asset > 0 else 0.0
+                if max_ratio >= 50.0:
+                    st.caption(f"⚠️ 1社に総資産の {max_ratio:.1f}% が集中しています。複数社に分けると値下がりリスクを抑えられます。")
+                elif len(held_codes) >= 3:
+                    st.caption(f"✅ {len(held_codes)}社にバランスよく分散投資できています！")
+                else:
+                    st.caption(f"📊 現在 {len(held_codes)}社を保有中（最大構成比: {max_ratio:.1f}%）。")
 
         st.subheader("保有銘柄一覧（リアルタイム評価）")
         if not held_codes:
             st.info("現在保有している銘柄はありません。「現実チャート・株式売買」タブから購入してみましょう。")
         else:
-            rows = []
-            held_info_map: dict[str, dict] = {}
-            for code in held_codes:
-                pos = portfolio[code]
-                shares = int(pos["shares"])
-                avg_p = float(pos["avg_price"])
-                cur_p = float(latest_prices.get(code, avg_p))
-                eval_val = cur_p * shares
-                cost_val = avg_p * shares
-                pl = eval_val - cost_val
-                pl_pct = (pl / cost_val * 100.0) if cost_val > 0 else 0.0
-                name_str = pos.get("name") or resolve_japanese_company_name(code)
-                held_info_map[code] = {
-                    "name": name_str,
-                    "shares": shares,
-                    "avg_p": avg_p,
-                    "cur_p": cur_p,
-                    "eval_val": eval_val,
-                    "pl": pl,
-                    "pl_pct": pl_pct,
-                }
-                rows.append(
-                    {
-                        "市場": "🇺🇸 米国" if is_us_stock(code) else "🇯🇵 日本",
-                        "コード": code,
-                        "企業名": name_str,
-                        "保有株数": f"{shares:,}株",
-                        "平均取得単価(円)": f"¥{avg_p:,.1f}",
-                        "現在株価(円換算)": f"¥{cur_p:,.1f}",
-                        "評価額": f"¥{round(eval_val):,}",
-                        "含み損益": f"{pl:+,.0f}円 ({pl_pct:+.2f}%)",
-                    }
-                )
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
             st.divider()
