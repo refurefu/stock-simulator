@@ -1943,33 +1943,117 @@ def main() -> None:
             "気になる企業を2〜4社選ぶと、基準日の株価を **0%** として「どの企業がどれだけ伸びたか（％）」を1つのグラフに重ねて比較できます。"
         )
 
+        if "compare_selected_codes" not in st.session_state:
+            st.session_state.compare_selected_codes = ["7203", "7267"]
+
+        def _build_compare_option_label(c_code: str) -> str:
+            return f"{c_code} : {resolve_japanese_company_name(c_code)}"
+
+        # 1. 企業名・コード検索から比較対象を追加するエリア
+        st.markdown("**🔍 企業名・コードで検索して比較対象に追加（東証 約4,000社 ＆ 米国株対応）**")
+        s_col1, s_col2, s_col3 = st.columns([1.4, 1.6, 0.8], gap="small")
+        with s_col1:
+            comp_search_q = st.text_input(
+                "検索キーワード",
+                placeholder="例: サンリオ、村田製作所、ディズニー、NVDA",
+                key="compare_search_query",
+                label_visibility="collapsed",
+            ).strip()
+
+        comp_search_matches: list[tuple[str, str]] = []
+        if comp_search_q:
+            if re.fullmatch(r"[0-9A-Za-z]{4}", comp_search_q) and not is_us_stock(comp_search_q):
+                c_up = comp_search_q.upper()
+                comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
+            elif is_us_stock(comp_search_q) and comp_search_q.upper() not in {
+                "SONY", "HONDA", "CANON", "RICOH", "NIKON", "SECOM", "ASICS", "AEON", "ENEOS", "INPEX"
+            }:
+                c_up = comp_search_q.upper()
+                comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
+            else:
+                with st.spinner(f"「{comp_search_q}」で検索中..."):
+                    comp_search_matches = search_japanese_stocks(comp_search_q, market_filter="ALL")
+
+        with s_col2:
+            if not comp_search_q:
+                st.caption("← 企業名の一部やコードを入力すると候補が表示されます")
+                selected_add_opt = ""
+            elif not comp_search_matches:
+                st.warning(f"「{comp_search_q}」に一致する企業が見つかりませんでした。")
+                selected_add_opt = ""
+            else:
+                match_opts = [f"{c} : {n}" for c, n in comp_search_matches]
+                selected_add_opt = st.selectbox(
+                    "検索結果から選択",
+                    options=match_opts,
+                    key="compare_search_result_select",
+                    label_visibility="collapsed",
+                )
+
+        def _add_searched_stock_to_compare(opt_str: str) -> None:
+            if not opt_str or ":" not in opt_str:
+                return
+            add_c = opt_str.split(":")[0].strip().upper()
+            cur_list = list(st.session_state.get("compare_selected_codes", []))
+            if add_c in cur_list:
+                st.toast(f"{opt_str} はすでに比較リストに入っています。", icon="ℹ️")
+                return
+            if len(cur_list) >= 4:
+                st.toast("比較できる企業は最大4社までです。先に1社外してから追加してください。", icon="⚠️")
+                return
+            cur_list.append(add_c)
+            st.session_state.compare_selected_codes = cur_list
+            st.session_state.compare_stocks_multiselect = [_build_compare_option_label(x) for x in cur_list]
+
+        with s_col3:
+            add_btn_disabled = (not selected_add_opt) or (len(st.session_state.compare_selected_codes) >= 4)
+            st.button(
+                "➕ 比較に追加",
+                key="btn_add_compare_stock",
+                disabled=add_btn_disabled,
+                use_container_width=True,
+                on_click=_add_searched_stock_to_compare,
+                args=(selected_add_opt,),
+            )
+
+        # 2. 選択中の比較企業マルチセレクト（候補プールにも主要130社以上を収録）
         candidate_codes: list[str] = []
         seen_cand: set[str] = set()
-        for c in list(held_codes) + data.get("favorites", []) + list(PRESET_STOCKS.keys()) + list(US_PRESET_STOCKS.keys()):
+        for c in (
+            list(st.session_state.compare_selected_codes)
+            + list(held_codes)
+            + data.get("favorites", [])
+            + list(JP_STOCK_NAMES.keys())
+            + list(US_STOCK_NAMES.keys())
+        ):
             if c not in seen_cand:
                 seen_cand.add(c)
                 candidate_codes.append(c)
 
-        candidate_options = [f"{c} : {resolve_japanese_company_name(c)}" for c in candidate_codes]
-        default_compare = [opt for opt in candidate_options if opt.startswith(("7203 :", "7267 :"))]
-        if len(default_compare) < 2 and len(candidate_options) >= 2:
-            default_compare = candidate_options[:2]
+        candidate_options = [_build_compare_option_label(c) for c in candidate_codes]
+        current_selected_options = [
+            _build_compare_option_label(c) for c in st.session_state.compare_selected_codes
+        ]
 
-        comp_c1, comp_c2 = st.columns([2.2, 1.0], gap="medium")
-        with comp_c1:
-            selected_compare_opts = st.multiselect(
-                "比較する企業を選択（2〜4社）",
-                options=candidate_options,
-                default=default_compare,
-                max_selections=4,
-                key="compare_stocks_multiselect",
-            )
-        with comp_c2:
-            extra_compare_codes_raw = st.text_input(
-                "リスト外のコードを直接追加（任意・カンマ区切り）",
-                placeholder="例: 6981, NVDA",
-                key="compare_extra_codes",
-            ).strip()
+        if "compare_stocks_multiselect" not in st.session_state:
+            st.session_state.compare_stocks_multiselect = current_selected_options
+
+        def _on_compare_multiselect_change() -> None:
+            picked = st.session_state.get("compare_stocks_multiselect", [])
+            new_codes: list[str] = []
+            for item in picked:
+                c_part = item.split(":")[0].strip().upper()
+                if c_part and c_part not in new_codes:
+                    new_codes.append(c_part)
+            st.session_state.compare_selected_codes = new_codes
+
+        st.multiselect(
+            "比較中の企業（2〜4社・一覧から直接検索して追加や「×」で解除もできます）",
+            options=candidate_options,
+            max_selections=4,
+            key="compare_stocks_multiselect",
+            on_change=_on_compare_multiselect_change,
+        )
 
         compare_period_map = {
             "1ヶ月": "1mo",
@@ -1987,17 +2071,7 @@ def main() -> None:
         )
         comp_period_val = compare_period_map[comp_period_label]
 
-        target_compare_codes: list[str] = []
-        for opt in selected_compare_opts:
-            c_part = opt.split(":")[0].strip().upper()
-            if c_part and c_part not in target_compare_codes:
-                target_compare_codes.append(c_part)
-
-        if extra_compare_codes_raw:
-            for token in re.split(r"[,、\s]+", extra_compare_codes_raw):
-                clean_tok = token.strip().upper().replace(".T", "")
-                if clean_tok and clean_tok not in target_compare_codes and len(target_compare_codes) < 4:
-                    target_compare_codes.append(clean_tok)
+        target_compare_codes = list(st.session_state.compare_selected_codes)
 
         if len(target_compare_codes) < 2:
             st.info("比較する企業を **2社以上** 選択すると、値動き比較グラフが表示されます。")
