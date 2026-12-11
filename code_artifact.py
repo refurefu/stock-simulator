@@ -2196,24 +2196,40 @@ def main() -> None:
             st.info("まだバッジを獲得していません。まずは「現実チャート・株式売買」タブから1社購入して **🌱 投資家デビュー** を目指しましょう！")
         else:
             st.caption(f"現在 **{len(unlocked_badges)} / {len(all_badges)} 個** のバッジを獲得しています！")
-            for b_start in range(0, len(unlocked_badges), 4):
-                b_chunk = unlocked_badges[b_start : b_start + 4]
-                b_cols = st.columns(4)
+            for b_start in range(0, len(unlocked_badges), 3):
+                b_chunk = unlocked_badges[b_start : b_start + 3]
+                b_cols = st.columns(3)
                 for b_idx, badge in enumerate(b_chunk):
                     with b_cols[b_idx]:
                         st.success(f"**{badge['icon']} {badge['title']}**\n\n{badge['desc']}")
 
         with st.expander(f"📋 全{len(all_badges)}種類のバッジ一覧と獲得条件を見る"):
-            badge_table_rows = [
-                {
-                    "状態": "✅ 獲得済み" if b["unlocked"] else "🔒 未獲得",
-                    "バッジ名": f"{b['icon']} {b['title']}",
-                    "獲得条件": b["condition"],
-                    "説明": b["desc"],
-                }
-                for b in all_badges
-            ]
-            st.dataframe(pd.DataFrame(badge_table_rows), use_container_width=True, hide_index=True)
+            badge_filter = st.radio(
+                "表示フィルター",
+                options=["すべて表示", "🔒 未獲得のみ", "✅ 獲得済みのみ"],
+                horizontal=True,
+                key="badge_list_filter_radio",
+            )
+            if badge_filter == "🔒 未獲得のみ":
+                filtered_badges = [b for b in all_badges if not b["unlocked"]]
+            elif badge_filter == "✅ 獲得済みのみ":
+                filtered_badges = [b for b in all_badges if b["unlocked"]]
+            else:
+                filtered_badges = all_badges
+
+            if not filtered_badges:
+                st.info("該当するバッジはありません。")
+            else:
+                for idx_b in range(0, len(filtered_badges), 2):
+                    pair = filtered_badges[idx_b : idx_b + 2]
+                    pair_cols = st.columns(2)
+                    for col_i, b in enumerate(pair):
+                        with pair_cols[col_i]:
+                            with st.container(border=True):
+                                status_tag = "✅ 獲得済み" if b["unlocked"] else "🔒 未獲得"
+                                st.markdown(f"**{b['icon']} {b['title']}**　`{status_tag}`")
+                                st.markdown(f"🎯 **獲得条件**：{b['condition']}")
+                                st.caption(b["desc"])
 
         st.divider()
 
