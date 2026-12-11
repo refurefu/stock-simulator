@@ -810,6 +810,9 @@ def evaluate_investment_badges(
     has_dip_buy = False
     has_smart_stop_loss = False
     has_hit_stock = False
+    has_super_hit_stock = False
+    win_sell_count = 0
+    total_sell_count = 0
     trade_dates: set[str] = set()
 
     for tx in tx_list:
@@ -832,23 +835,33 @@ def evaluate_investment_badges(
             avg_cost_tracker[c] = (new_sh, new_avg)
         elif tx.get("type") == "売却" and sh > 0:
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, pr))
+            total_sell_count += 1
             if cur_avg > 0:
                 realized_profit_total += (pr - cur_avg) * sh
+                if pr > cur_avg:
+                    win_sell_count += 1
                 if pr < cur_avg and cleaned_memo:
                     has_smart_stop_loss = True
-                if (pr - cur_avg) / cur_avg >= 0.15:
+                gain_rate = (pr - cur_avg) / cur_avg
+                if gain_rate >= 0.15:
                     has_hit_stock = True
+                if gain_rate >= 0.30:
+                    has_super_hit_stock = True
             avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
 
-    # 保有中銘柄の含み益率（+15%以上）および均等分散チェック
+    # 保有中銘柄の含み益率（+15% / +30%以上）および均等分散チェック
     max_single_ratio = 0.0
     for c in held_codes:
         pos = portfolio.get(c, {})
         sh = int(pos.get("shares", 0))
         avg_p = float(pos.get("avg_price", 0.0))
         cur_p = float(price_map.get(c, avg_p))
-        if avg_p > 0 and (cur_p - avg_p) / avg_p >= 0.15:
-            has_hit_stock = True
+        if avg_p > 0:
+            hold_gain_rate = (cur_p - avg_p) / avg_p
+            if hold_gain_rate >= 0.15:
+                has_hit_stock = True
+            if hold_gain_rate >= 0.30:
+                has_super_hit_stock = True
         if total_asset > 0 and sh > 0:
             ratio = (cur_p * sh) / total_asset
             if ratio > max_single_ratio:
@@ -858,6 +871,7 @@ def evaluate_investment_badges(
 
     today_d = today_jst()
     has_long_hold = False
+    has_diamond_hand = False
     if held_codes:
         first_buy_date_by_code: dict[str, date] = {}
         for tx in buy_txs:
@@ -870,9 +884,16 @@ def evaluate_investment_badges(
             except Exception:
                 pass
         for c in held_codes:
-            if c in first_buy_date_by_code and (today_d - first_buy_date_by_code[c]).days >= 14:
-                has_long_hold = True
-                break
+            if c in first_buy_date_by_code:
+                held_days = (today_d - first_buy_date_by_code[c]).days
+                if held_days >= 14:
+                    has_long_hold = True
+                if held_days >= 30:
+                    pos = portfolio.get(c, {})
+                    avg_p = float(pos.get("avg_price", 0.0))
+                    cur_p = float(price_map.get(c, avg_p))
+                    if avg_p > 0 and (cur_p - avg_p) / avg_p >= 0.10:
+                        has_diamond_hand = True
 
     # 自動付与される米国株レート注記を除き、生徒自身が投資理由メモを書いた累計回数をカウント
     user_memo_count = 0
@@ -887,6 +908,8 @@ def evaluate_investment_badges(
     is_balanced_cash = len(held_codes) >= 3 and (25.0 <= cash_ratio_pct <= 50.0)
     is_aggressive_invest = len(held_codes) >= 1 and stock_ratio_pct >= 75.0
     is_global_investor = held_jp_count >= 1 and held_us_count >= 1 and len(held_codes) >= 4
+    is_global_master = held_jp_count >= 3 and held_us_count >= 3 and len(held_codes) >= 10
+    is_high_win_rate = total_sell_count >= 5 and (win_sell_count / total_sell_count) >= 0.80
 
     growth_pct = ((total_asset - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0
 
@@ -1030,6 +1053,41 @@ def evaluate_investment_badges(
             "desc": "初期資金500万円から＋15%（75万円増）を達成した伝説の投資家！",
             "condition": "総資産が575万円（+15.0%）以上になる",
             "unlocked": growth_pct >= 15.0,
+        },
+        {
+            "icon": "💎",
+            "title": "鉄の握力（ダイヤモンド・ハンド）",
+            "desc": "企業の成長を信じて1ヶ月以上持ち続け、見事に大きな含み益を獲得！",
+            "condition": "購入した銘柄を30日以上保有し、かつ＋10%以上の含み益を出している",
+            "unlocked": has_diamond_hand,
+        },
+        {
+            "icon": "☄️",
+            "title": "大化け銘柄発掘マスター",
+            "desc": "株価が＋30%以上急騰するお宝銘柄を見事に発掘！",
+            "condition": "1銘柄で買値から＋30%以上の含み益または確定利益を出す",
+            "unlocked": has_super_hit_stock,
+        },
+        {
+            "icon": "🎯",
+            "title": "勝率80%の凄腕トレーダー",
+            "desc": "高い精度で利確を重ね、売り判断の8割以上でプラス収支を達成！",
+            "condition": "売却取引を累計5回以上行い、そのうち利益確定（＋）の割合が80%以上ある",
+            "unlocked": is_high_win_rate,
+        },
+        {
+            "icon": "🌐",
+            "title": "世界10社分散ポートフォリオ極",
+            "desc": "日米の優良企業10社以上に分散投資する本格的なファンドマネージャー級構成！",
+            "condition": "日本株を3社以上・米国株を3社以上保有し、合計10銘柄以上を同時保有する",
+            "unlocked": is_global_master,
+        },
+        {
+            "icon": "🏦",
+            "title": "資産＋25%突破の覇者",
+            "desc": "初期資金500万円から＋25%（125万円増・625万円）を達成した最高峰の称号！",
+            "condition": "総資産が625万円（+25.0%）以上になる",
+            "unlocked": growth_pct >= 25.0,
         },
     ]
 
