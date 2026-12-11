@@ -88,6 +88,45 @@ PRESET_STOCKS = {
     "9501": "東京電力HD",
 }
 
+# 米国株（NYSE / NASDAQ）主要銘柄プリセット
+US_PRESET_STOCKS = {
+    "AAPL": "Apple（アップル）",
+    "NVDA": "NVIDIA（エヌビディア）",
+    "MSFT": "Microsoft（マイクロソフト）",
+    "AMZN": "Amazon.com（アマゾン）",
+    "GOOGL": "Alphabet / Google（グーグル）",
+    "META": "Meta Platforms（メタ）",
+    "TSLA": "Tesla（テスラ）",
+    "NFLX": "Netflix（ネットフリックス）",
+    "KO": "Coca-Cola（コカ・コーラ）",
+    "MCD": "McDonald's（マクドナルド）",
+    "DIS": "Walt Disney（ディズニー）",
+    "NKE": "NIKE（ナイキ）",
+    "SBUX": "Starbucks（スターバックス）",
+    "COST": "Costco（コストコ）",
+    "AMD": "AMD（アドバンスト・マイクロ・デバイセズ）",
+    "INTC": "Intel（インテル）",
+    "V": "Visa（ビザ）",
+    "JPM": "JPMorgan Chase（JPモルガン）",
+}
+
+# 米国株の検索・名称解決用辞書
+US_STOCK_NAMES = {
+    **US_PRESET_STOCKS,
+    "WMT": "Walmart（ウォルマート）",
+    "PG": "Procter & Gamble（P&G）",
+    "JNJ": "Johnson & Johnson（J&J）",
+    "BA": "Boeing（ボーイング）",
+    "CRM": "Salesforce（セールスフォース）",
+    "ORCL": "Oracle（オラクル）",
+    "ADBE": "Adobe（アドビ）",
+    "QCOM": "Qualcomm（クアルコム）",
+    "UBER": "Uber Technologies（ウーバー）",
+    "PYPL": "PayPal（ペイパル）",
+    "SPOT": "Spotify（スポティファイ）",
+    "BRK-B": "Berkshire Hathaway（バークシャー）",
+}
+
 # 企業名検索・コード直接入力時に即座に日本語名を表示するための拡張辞書
 JP_STOCK_NAMES = {
     **PRESET_STOCKS,
@@ -172,15 +211,33 @@ JP_STOCK_NAMES = {
 }
 
 
+def is_us_stock(code: str) -> bool:
+    """銘柄コードが米国株ティッカー（英字のみ）かどうかを判定する"""
+    clean = code.strip().upper().replace(".T", "")
+    return bool(re.fullmatch(r"[A-Z]{1,5}(?:-[A-Z]{1,2})?", clean))
+
+
 # ==============================================================================
 # 企業名取得・名称検索・データ永続化ヘルパー
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def resolve_japanese_company_name(code: str) -> str:
-    """4桁証券コードから東証上場企業の日本語名称を取得する"""
+    """証券コード／ティッカーから企業名を取得する（日本株・米国株両対応）"""
     clean_code = code.strip().upper().replace(".T", "")
     if clean_code in JP_STOCK_NAMES:
         return JP_STOCK_NAMES[clean_code]
+    if clean_code in US_STOCK_NAMES:
+        return US_STOCK_NAMES[clean_code]
+
+    if is_us_stock(clean_code):
+        try:
+            info = yf.Ticker(clean_code).info
+            short_name = info.get("shortName") or info.get("longName")
+            if short_name:
+                return f"{short_name}"
+        except Exception:
+            pass
+        return f"米国株 ({clean_code})"
 
     try:
         url = f"https://finance.yahoo.co.jp/quote/{clean_code}.T"
@@ -204,8 +261,8 @@ def resolve_japanese_company_name(code: str) -> str:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def search_japanese_stocks(query: str) -> list[tuple[str, str]]:
-    """企業名（一部でも可）から東証の上場企業を検索し、(証券コード, 企業名) のリストを返す"""
+def search_japanese_stocks(query: str, market_filter: str = "ALL") -> list[tuple[str, str]]:
+    """企業名（一部でも可）から日本株・米国株を検索し、(コード, 企業名) のリストを返す"""
     q = query.strip()
     if not q:
         return []
@@ -214,34 +271,43 @@ def search_japanese_stocks(query: str) -> list[tuple[str, str]]:
     seen_codes: set[str] = set()
     q_lower = q.lower()
 
-    # 1. 内蔵の主要企業辞書から部分一致で高速検索
-    for code, name in JP_STOCK_NAMES.items():
-        if q_lower in name.lower() or q_lower == code.lower():
-            results.append((code, name))
-            seen_codes.add(code)
+    # 1. 米国株辞書から部分一致検索
+    if market_filter in ("ALL", "US"):
+        for code, name in US_STOCK_NAMES.items():
+            if q_lower in name.lower() or q_lower == code.lower():
+                results.append((code, name))
+                seen_codes.add(code)
 
-    # 2. Yahoo!ファイナンス日本版の検索結果から東証上場銘柄を補完検索
-    try:
-        encoded_q = urllib.parse.quote(q)
-        url = f"https://finance.yahoo.co.jp/search/?query={encoded_q}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-        )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+    # 2. 日本株辞書から部分一致検索
+    if market_filter in ("ALL", "JP"):
+        for code, name in JP_STOCK_NAMES.items():
+            if q_lower in name.lower() or q_lower == code.lower():
+                results.append((code, name))
+                seen_codes.add(code)
 
-        found_codes = re.findall(r"/quote/([0-9A-Za-z]{4})\.T", html)
-        for raw_c in found_codes:
-            c = raw_c.upper()
-            if c not in seen_codes:
-                seen_codes.add(c)
-                comp_name = resolve_japanese_company_name(c)
-                results.append((c, comp_name))
-                if len(results) >= 12:
-                    break
-    except Exception:
-        pass
+    # 3. 日本株モード時はYahoo!ファイナンス日本版の検索結果も補完
+    if market_filter in ("ALL", "JP"):
+        try:
+            encoded_q = urllib.parse.quote(q)
+            url = f"https://finance.yahoo.co.jp/search/?query={encoded_q}"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+
+            found_codes = re.findall(r"/quote/([0-9A-Za-z]{4})\.T", html)
+            for raw_c in found_codes:
+                c = raw_c.upper()
+                if c not in seen_codes:
+                    seen_codes.add(c)
+                    comp_name = resolve_japanese_company_name(c)
+                    results.append((c, comp_name))
+                    if len(results) >= 12:
+                        break
+        except Exception:
+            pass
 
     return results
 
@@ -371,13 +437,31 @@ def delete_account_data(account_id: str) -> None:
 
 
 # ==============================================================================
-# 現実株価・チャートデータ取得（yfinance）
+# 現実株価・為替レート・チャートデータ取得（yfinance）
 # ==============================================================================
 @st.cache_data(ttl=120, show_spinner=False)
+def fetch_usdjpy_rate() -> float:
+    """現在のドル円為替レート（USD/JPY）を取得する"""
+    try:
+        df = yf.Ticker("USDJPY=X").history(period="5d", interval="1d", auto_adjust=False)
+        if df is not None and not df.empty:
+            df = df.dropna(subset=["Close"])
+            if not df.empty:
+                rate = float(df["Close"].iloc[-1])
+                if rate > 50.0:
+                    return rate
+    except Exception:
+        pass
+    return 150.0
+
+
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> dict:
-    """東証銘柄(.T)の最新株価と過去の価格履歴を取得する"""
+    """東証銘柄(.T)または米国株の最新株価と過去の価格履歴を取得する"""
     clean_code = code.strip().upper().replace(".T", "")
-    ticker_symbol = f"{clean_code}.T"
+    us_flag = is_us_stock(clean_code)
+    ticker_symbol = clean_code if us_flag else f"{clean_code}.T"
+    currency = "USD" if us_flag else "JPY"
     company_name = resolve_japanese_company_name(clean_code)
 
     try:
@@ -388,11 +472,11 @@ def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> di
             df = ticker.history(period="5d", interval="1d", auto_adjust=False)
 
         if df is None or df.empty:
-            return {"ok": False, "error": f"証券コード「{clean_code}」の株価データが見つかりませんでした。"}
+            return {"ok": False, "error": f"銘柄コード「{clean_code}」の株価データが見つかりませんでした。"}
 
         df = df.dropna(subset=["Close"])
         if df.empty:
-            return {"ok": False, "error": f"証券コード「{clean_code}」の有効な終値データがありません。"}
+            return {"ok": False, "error": f"銘柄コード「{clean_code}」の有効な終値データがありません。"}
 
         current_price = float(df["Close"].iloc[-1])
         prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else float(df["Open"].iloc[-1])
@@ -407,6 +491,8 @@ def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> di
             "ok": True,
             "code": clean_code,
             "name": company_name,
+            "is_us": us_flag,
+            "currency": currency,
             "price": current_price,
             "prev_price": prev_price,
             "open": open_price,
@@ -422,19 +508,21 @@ def fetch_stock_data(code: str, period: str = "3mo", interval: str = "1d") -> di
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_latest_prices_batch(codes: tuple[str, ...]) -> dict[str, float]:
-    """保有銘柄の最新株価をまとめて取得する"""
+    """保有銘柄の最新株価をまとめて取得する（米国株は現在のドル円レートで自動円換算）"""
     prices: dict[str, float] = {}
+    usdjpy = fetch_usdjpy_rate() if any(is_us_stock(c) for c in codes) else 150.0
     for code in codes:
         res = fetch_stock_data(code, period="5d", interval="1d")
         if res.get("ok"):
-            prices[code] = float(res["price"])
+            raw_p = float(res["price"])
+            prices[code] = (raw_p * usdjpy) if res.get("is_us") else raw_p
     return prices
 
 
 # ==============================================================================
 # チャート描画（Plotly）
 # ==============================================================================
-def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
+def build_candlestick_chart(df: pd.DataFrame, title_label: str, currency: str = "JPY") -> go.Figure:
     plot_df = df.copy()
     plot_df["MA5"] = plot_df["Close"].rolling(window=5).mean()
     plot_df["MA20"] = plot_df["Close"].rolling(window=20).mean()
@@ -479,6 +567,12 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
         )
     )
 
+    y_axis_cfg = (
+        dict(tickprefix="$", tickformat=",.2f", title="株価 (USD $)")
+        if currency == "USD"
+        else dict(tickformat=",", title="株価 (円)")
+    )
+
     fig.update_layout(
         title=dict(text=title_label, font=dict(size=15), x=0, xanchor="left", y=0.98, yanchor="top"),
         xaxis_rangeslider_visible=False,
@@ -492,7 +586,7 @@ def build_candlestick_chart(df: pd.DataFrame, title_label: str) -> go.Figure:
             xanchor="left",
             x=0,
         ),
-        yaxis=dict(tickformat=",", title="株価 (円)"),
+        yaxis=y_axis_cfg,
         hovermode="x unified",
     )
     return fig
@@ -632,6 +726,7 @@ def render_ranking_section(current_display_name: str = "") -> None:
         if st.button("🔄 ランキングを最新化", key="refresh_ranking_btn", use_container_width=True):
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
+            fetch_usdjpy_rate.clear()
             st.toast("最新株価でランキングを再集計しました！", icon="🏆")
             st.rerun()
 
@@ -1035,23 +1130,25 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # ヘッダー・最新株価更新ボタン
     # --------------------------------------------------------------------------
+    usdjpy_rate = fetch_usdjpy_rate()
     head_col1, head_col2 = st.columns([3.4, 1.0])
     with head_col1:
-        st.title("📈 授業用 株式投資シミュレーター（現実株価連動版）")
+        st.title("📈 授業用 株式投資シミュレーター（日米・現実株価連動版）")
         st.caption(
             f"現在の選択中アカウント：**{data['display_name']}** ｜ 初期資金：500万円 ｜ "
-            f"東証の実際の株価（約15〜20分遅れ）連動 ｜ 取得時刻：{now_jst().strftime('%H:%M:%S')}（日本時間）"
+            f"為替レート：**1ドル = {usdjpy_rate:.2f}円** ｜ 取得時刻：{now_jst().strftime('%H:%M:%S')}（日本時間）"
         )
     with head_col2:
         st.write("")
         if st.button(
             "🔄 最新株価に更新",
             use_container_width=True,
-            help="チャートと保有銘柄の評価額を最新の現実株価に更新します",
+            help="チャートと保有銘柄の評価額・為替レートを最新に更新します",
         ):
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
-            st.toast("最新の現実株価に更新しました！", icon="🔄")
+            fetch_usdjpy_rate.clear()
+            st.toast("最新の現実株価と為替レートに更新しました！", icon="🔄")
             st.rerun()
 
     # --------------------------------------------------------------------------
@@ -1130,12 +1227,24 @@ def main() -> None:
         col_chart, col_order = st.columns([1.65, 1.0], gap="large")
 
         with col_chart:
-            st.subheader("1. 企業を選ぶ（東証の全上場企業 約4,000社対応）")
+            st.subheader("1. 企業を選ぶ（日本株 約4,000社 ＆ 米国株対応）")
 
             if "selected_stock_code" not in st.session_state:
                 st.session_state.selected_stock_code = "7203"
             if "last_search_query" not in st.session_state:
                 st.session_state.last_search_query = ""
+            if "market_choice" not in st.session_state:
+                st.session_state.market_choice = "🇯🇵 日本株（東証）"
+
+            def _on_market_change() -> None:
+                m_val = st.session_state.get("market_choice", "")
+                cur_c = st.session_state.get("selected_stock_code", "7203")
+                if m_val.startswith("🇺🇸") and not is_us_stock(cur_c):
+                    st.session_state.selected_stock_code = "AAPL"
+                    st.session_state.last_search_query = ""
+                elif m_val.startswith("🇯🇵") and is_us_stock(cur_c):
+                    st.session_state.selected_stock_code = "7203"
+                    st.session_state.last_search_query = ""
 
             def _on_preset_change() -> None:
                 val = st.session_state.get("preset_stock_selector", "")
@@ -1147,12 +1256,22 @@ def main() -> None:
                 if ":" in val:
                     st.session_state.selected_stock_code = val.split(":")[0].strip()
 
+            st.radio(
+                "市場を選択",
+                options=["🇯🇵 日本株（東証）", "🇺🇸 米国株（NYSE・NASDAQ）"],
+                horizontal=True,
+                key="market_choice",
+                on_change=_on_market_change,
+            )
+            is_us_mode = st.session_state.market_choice.startswith("🇺🇸")
+
             sel_c1, sel_c2 = st.columns([1.15, 1.05])
 
             with sel_c1:
-                preset_options = [f"{code} : {name}" for code, name in PRESET_STOCKS.items()]
+                active_presets = US_PRESET_STOCKS if is_us_mode else PRESET_STOCKS
+                preset_options = [f"{code} : {name}" for code, name in active_presets.items()]
                 st.selectbox(
-                    "主要銘柄プリセットから選ぶ",
+                    "米国株プリセットから選ぶ" if is_us_mode else "主要銘柄プリセットから選ぶ",
                     options=preset_options,
                     key="preset_stock_selector",
                     on_change=_on_preset_change,
@@ -1160,23 +1279,29 @@ def main() -> None:
 
             with sel_c2:
                 search_query = st.text_input(
-                    "企業名 または 証券コード（4桁）で検索",
-                    placeholder="例: 任天堂、サンリオ、6981",
+                    "企業名 または ティッカー（例: AAPL）で検索" if is_us_mode else "企業名 または 証券コード（4桁）で検索",
+                    placeholder="例: アップル、エヌビディア、TSLA" if is_us_mode else "例: 任天堂、サンリオ、6981",
                 ).strip()
 
             search_not_found = False
 
             if search_query:
                 is_new_query = search_query != st.session_state.last_search_query
-                # 4桁の証券コードが直接入力された場合
-                if re.fullmatch(r"[0-9A-Za-z]{4}", search_query):
+                # 4桁の東証コードまたは米国株ティッカー（英字1〜5文字）が直接入力された場合
+                if re.fullmatch(r"[0-9A-Za-z]{4}", search_query) and not is_us_stock(search_query):
+                    if is_new_query:
+                        st.session_state.selected_stock_code = search_query.upper()
+                        st.session_state.last_search_query = search_query
+                elif is_us_stock(search_query) and search_query.upper() not in {
+                    "SONY", "HONDA", "CANON", "RICOH", "NIKON", "SECOM", "ASICS", "AEON", "ENEOS", "INPEX"
+                }:
                     if is_new_query:
                         st.session_state.selected_stock_code = search_query.upper()
                         st.session_state.last_search_query = search_query
                 else:
                     # 企業名（名称）で検索
                     with st.spinner(f"「{search_query}」で上場企業を検索中..."):
-                        matched_stocks = search_japanese_stocks(search_query)
+                        matched_stocks = search_japanese_stocks(search_query, market_filter="ALL")
 
                     if not matched_stocks:
                         search_not_found = True
@@ -1218,6 +1343,9 @@ def main() -> None:
                                 help=f"{f_code} : {f_name}",
                             ):
                                 st.session_state.selected_stock_code = f_code
+                                st.session_state.market_choice = (
+                                    "🇺🇸 米国株（NYSE・NASDAQ）" if is_us_stock(f_code) else "🇯🇵 日本株（東証）"
+                                )
                                 st.rerun()
 
                 with st.expander(f"📋 お気に入り銘柄の最新株価を一覧比較する（{len(favorites)}社）"):
@@ -1226,11 +1354,13 @@ def main() -> None:
                     for f_code in favorites:
                         f_name = resolve_japanese_company_name(f_code)
                         p_val = fav_prices.get(f_code)
+                        market_tag = "🇺🇸 米国" if is_us_stock(f_code) else "🇯🇵 日本"
                         fav_rows.append(
                             {
-                                "証券コード": f_code,
+                                "市場": market_tag,
+                                "コード": f_code,
                                 "企業名": f_name,
-                                "現在株価": f"¥{p_val:,.1f}" if p_val is not None else "取得中",
+                                "現在株価（円換算）": f"¥{p_val:,.1f}" if p_val is not None else "取得中",
                             }
                         )
                     st.dataframe(pd.DataFrame(fav_rows), use_container_width=True, hide_index=True)
@@ -1250,10 +1380,10 @@ def main() -> None:
             period_val, interval_val = period_map[period_label]
 
             if search_not_found:
-                st.warning(f"「{search_query}」に一致する東証上場企業が見つかりませんでした。別の企業名か、4桁の証券コードを入力してください。")
+                st.warning(f"「{search_query}」に一致する上場企業が見つかりませんでした。別の企業名か、証券コード／ティッカーを入力してください。")
                 stock_res = {"ok": False}
             else:
-                with st.spinner(f"証券コード {target_code} の最新株価を取得中..."):
+                with st.spinner(f"銘柄 {target_code} の最新株価を取得中..."):
                     stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
 
                 if not stock_res.get("ok"):
@@ -1263,10 +1393,12 @@ def main() -> None:
                     cur_price = stock_res["price"]
                     diff_val = stock_res["diff"]
                     diff_pct = stock_res["diff_pct"]
+                    res_is_us = stock_res.get("is_us", False)
 
                     title_c1, title_c2 = st.columns([3.0, 1.2])
                     with title_c1:
-                        st.markdown(f"### {disp_name} `[{stock_res['code']}.T]`")
+                        ticker_badge = f"{stock_res['code']} (米国株)" if res_is_us else f"{stock_res['code']}.T"
+                        st.markdown(f"### {disp_name} `[{ticker_badge}]`")
                     with title_c2:
                         is_fav = stock_res["code"] in favorites
                         fav_btn_label = "★ お気に入り解除" if is_fav else "☆ お気に入り登録"
@@ -1282,12 +1414,27 @@ def main() -> None:
                             st.rerun()
 
                     p1, p2, p3, p4 = st.columns(4)
-                    p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
-                    p2.metric("始値", f"¥{stock_res['open']:,.1f}")
-                    p3.metric("高値", f"¥{stock_res['high']:,.1f}")
-                    p4.metric("安値", f"¥{stock_res['low']:,.1f}")
+                    if res_is_us:
+                        jpy_converted = cur_price * usdjpy_rate
+                        p1.metric(
+                            f"現在株価（約 ¥{round(jpy_converted):,}）",
+                            f"${cur_price:,.2f}",
+                            f"{diff_val:+.2f}$ ({diff_pct:+.2f}%)",
+                        )
+                        p2.metric("始値", f"${stock_res['open']:,.2f}")
+                        p3.metric("高値", f"${stock_res['high']:,.2f}")
+                        p4.metric("安値", f"${stock_res['low']:,.2f}")
+                    else:
+                        p1.metric("現在株価", f"¥{cur_price:,.1f}", f"{diff_val:+.1f}円 ({diff_pct:+.2f}%)")
+                        p2.metric("始値", f"¥{stock_res['open']:,.1f}")
+                        p3.metric("高値", f"¥{stock_res['high']:,.1f}")
+                        p4.metric("安値", f"¥{stock_res['low']:,.1f}")
 
-                    fig = build_candlestick_chart(stock_res["df"], f"{disp_name}（{stock_res['code']}）株価チャート")
+                    fig = build_candlestick_chart(
+                        stock_res["df"],
+                        f"{disp_name}（{stock_res['code']}）株価チャート",
+                        currency="USD" if res_is_us else "JPY",
+                    )
                     st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG)
 
         with col_order:
@@ -1297,16 +1444,25 @@ def main() -> None:
             else:
                 code_str = stock_res["code"]
                 disp_name = stock_res["name"]
-                unit_price = float(stock_res["price"])
+                res_is_us = stock_res.get("is_us", False)
+                raw_usd_price = float(stock_res["price"])
+                unit_price_jpy = (raw_usd_price * usdjpy_rate) if res_is_us else raw_usd_price
                 owned_shares = int(portfolio.get(code_str, {}).get("shares", 0))
 
-                st.info(f"**対象銘柄**: {disp_name}（{code_str}）\n\n**現在保有株数**: {owned_shares:,} 株")
+                if res_is_us:
+                    st.info(
+                        f"**対象銘柄**: {disp_name}（{code_str} / 米国株）\n\n"
+                        f"**1株あたり円換算**: ¥{unit_price_jpy:,.1f}（${raw_usd_price:,.2f} × {usdjpy_rate:.2f}円）\n\n"
+                        f"**現在保有株数**: {owned_shares:,} 株"
+                    )
+                else:
+                    st.info(f"**対象銘柄**: {disp_name}（{code_str}）\n\n**現在保有株数**: {owned_shares:,} 株")
 
                 side = st.radio("売買区分", options=["買い注文（BUY）", "売り注文（SELL）"], horizontal=True)
                 is_buy = side.startswith("買い")
 
                 if is_buy:
-                    max_shares = int(cash // unit_price) if unit_price > 0 else 0
+                    max_shares = int(cash // unit_price_jpy) if unit_price_jpy > 0 else 0
                     st.caption(f"買付可能上限: **{max_shares:,} 株**（買付余力: ¥{round(cash):,}）")
                 else:
                     max_shares = owned_shares
@@ -1316,16 +1472,16 @@ def main() -> None:
                     "注文株数（1株単位で購入可能）",
                     min_value=1,
                     max_value=max(1, max_shares),
-                    value=min(100, max(1, max_shares)) if max_shares > 0 else 1,
+                    value=min(10, max(1, max_shares)) if (res_is_us and max_shares > 0) else (min(100, max(1, max_shares)) if max_shares > 0 else 1),
                     step=1,
                 )
 
-                est_total = unit_price * shares_input
-                st.metric("概算約定金額（手数料無料）", f"¥{round(est_total):,}")
+                est_total = unit_price_jpy * shares_input
+                st.metric("概算約定金額（円換算・手数料無料）", f"¥{round(est_total):,}")
 
                 memo_input = st.text_input(
                     "投資理由メモ（振り返り・提出用）",
-                    placeholder="例: 新商品の発表で今後の売上成長を期待",
+                    placeholder="例: AI半導体の需要拡大と円安トレンドを期待",
                 )
 
                 btn_disabled = is_expired or (max_shares <= 0) or (shares_input > max_shares)
@@ -1333,6 +1489,9 @@ def main() -> None:
 
                 if st.button(btn_label, type="primary", disabled=btn_disabled, use_container_width=True):
                     now_str = now_jst().strftime("%Y-%m-%d %H:%M")
+                    fx_note = f" [米国株 ${raw_usd_price:,.2f} / 1ドル={usdjpy_rate:.2f}円]" if res_is_us else ""
+                    final_memo = (memo_input.strip() + fx_note).strip()
+
                     if is_buy:
                         if est_total > cash:
                             st.error("現金残高が不足しています。")
@@ -1354,9 +1513,9 @@ def main() -> None:
                                     "code": code_str,
                                     "name": disp_name,
                                     "shares": int(shares_input),
-                                    "price": round(unit_price, 1),
+                                    "price": round(unit_price_jpy, 1),
                                     "total": round(est_total),
-                                    "memo": memo_input.strip(),
+                                    "memo": final_memo,
                                 }
                             )
                             save_account_data(st.session_state.current_account_id, data)
@@ -1380,9 +1539,9 @@ def main() -> None:
                                     "code": code_str,
                                     "name": disp_name,
                                     "shares": int(shares_input),
-                                    "price": round(unit_price, 1),
+                                    "price": round(unit_price_jpy, 1),
                                     "total": round(est_total),
-                                    "memo": memo_input.strip(),
+                                    "memo": final_memo,
                                 }
                             )
                             save_account_data(st.session_state.current_account_id, data)
@@ -1428,11 +1587,12 @@ def main() -> None:
                 }
                 rows.append(
                     {
-                        "証券コード": code,
+                        "市場": "🇺🇸 米国" if is_us_stock(code) else "🇯🇵 日本",
+                        "コード": code,
                         "企業名": name_str,
                         "保有株数": f"{shares:,}株",
-                        "平均取得単価": f"¥{avg_p:,.1f}",
-                        "現在株価": f"¥{cur_p:,.1f}",
+                        "平均取得単価(円)": f"¥{avg_p:,.1f}",
+                        "現在株価(円換算)": f"¥{cur_p:,.1f}",
                         "評価額": f"¥{round(eval_val):,}",
                         "含み損益": f"{pl:+,.0f}円 ({pl_pct:+.2f}%)",
                     }
