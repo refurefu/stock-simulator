@@ -790,16 +790,20 @@ def evaluate_investment_badges(
     total_asset: float,
     initial_cash: float,
 ) -> list[dict]:
-    """取引履歴・保有状況・総資産から投資スタイル・バッジ（称号）を判定する"""
+    """取引履歴・保有状況・お気に入り・総資産から投資スタイル・バッジ（称号）を判定する"""
     tx_list: list[dict] = data.get("transactions", [])
+    favorites: list[str] = data.get("favorites", [])
+    cash_val = float(data.get("cash", INITIAL_CASH))
+
     buy_txs = [tx for tx in tx_list if tx.get("type") == "購入"]
+    sell_txs = [tx for tx in tx_list if tx.get("type") == "売却"]
 
-    all_traded_codes = {str(tx.get("code", "")).strip() for tx in tx_list if tx.get("code")} | set(held_codes)
-    has_jp = any(not is_us_stock(c) for c in all_traded_codes)
-    has_us = any(is_us_stock(c) for c in all_traded_codes)
+    held_jp_count = sum(1 for c in held_codes if not is_us_stock(c))
+    held_us_count = sum(1 for c in held_codes if is_us_stock(c))
 
+    # 移動平均取得単価を追跡し、売却時の確定損益（累計円）を算出
     avg_cost_tracker: dict[str, tuple[int, float]] = {}
-    has_realized_profit = False
+    realized_profit_total = 0.0
     for tx in tx_list:
         c = str(tx.get("code", "")).strip()
         sh = int(tx.get("shares", 0))
@@ -811,8 +815,8 @@ def evaluate_investment_badges(
             avg_cost_tracker[c] = (new_sh, new_avg)
         elif tx.get("type") == "売却" and sh > 0:
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, pr))
-            if pr > cur_avg and cur_avg > 0:
-                has_realized_profit = True
+            if cur_avg > 0:
+                realized_profit_total += (pr - cur_avg) * sh
             avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
 
     today_d = today_jst()
@@ -829,12 +833,22 @@ def evaluate_investment_badges(
             except Exception:
                 pass
         for c in held_codes:
-            if c in first_buy_date_by_code and (today_d - first_buy_date_by_code[c]).days >= 7:
+            if c in first_buy_date_by_code and (today_d - first_buy_date_by_code[c]).days >= 14:
                 has_long_hold = True
                 break
 
-    memo_filled_count = sum(1 for tx in tx_list if str(tx.get("memo", "")).strip())
-    is_research_master = len(tx_list) >= 3 and memo_filled_count == len(tx_list)
+    # 自動付与される米国株レート注記を除き、生徒自身が投資理由メモを書いた累計回数をカウント
+    user_memo_count = 0
+    for tx in tx_list:
+        raw_memo = str(tx.get("memo", ""))
+        cleaned_memo = re.sub(r"\[米国株.*?\]", "", raw_memo).strip()
+        if cleaned_memo:
+            user_memo_count += 1
+
+    cash_ratio_pct = (cash_val / total_asset * 100.0) if total_asset > 0 else 100.0
+    is_balanced_cash = len(held_codes) >= 3 and (25.0 <= cash_ratio_pct <= 50.0)
+    is_global_investor = held_jp_count >= 1 and held_us_count >= 1 and len(held_codes) >= 4
+
     growth_pct = ((total_asset - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0
 
     return [
@@ -846,53 +860,95 @@ def evaluate_investment_badges(
             "unlocked": len(buy_txs) >= 1,
         },
         {
+            "icon": "📝",
+            "title": "リサーチの達人",
+            "desc": "自分の考えや根拠を丁寧にメモして投資を継続！",
+            "condition": "投資理由メモを累計5回以上記入する",
+            "unlocked": user_memo_count >= 5,
+        },
+        {
+            "icon": "⭐",
+            "title": "銘柄ウォッチャー",
+            "desc": "多くの企業をお気に入りに登録して比較観察！",
+            "condition": "お気に入り（★）に5社以上登録する",
+            "unlocked": len(favorites) >= 5,
+        },
+        {
             "icon": "🛡️",
             "title": "分散投資マスター",
-            "desc": "4社以上に分散してリスクを軽減！",
-            "condition": "同時に4銘柄以上を保有する",
-            "unlocked": len(held_codes) >= 4,
+            "desc": "6社以上に幅広く分散してリスクを徹底軽減！",
+            "condition": "同時に6銘柄以上を保有する",
+            "unlocked": len(held_codes) >= 6,
+        },
+        {
+            "icon": "🎯",
+            "title": "キャッシュ管理のプロ",
+            "desc": "複数銘柄に投資しつつ現金余力も絶妙にコントロール！",
+            "condition": "3銘柄以上保有しつつ、現金比率を25%〜50%に保つ",
+            "unlocked": is_balanced_cash,
         },
         {
             "icon": "🌍",
             "title": "グローバル投資家",
-            "desc": "日本株と米国株の両方に挑戦！",
-            "condition": "日本株と米国株の両方を取引・保有する",
-            "unlocked": has_jp and has_us,
+            "desc": "日本株と米国株を組み合わせた国際分散ポートフォリオを構築！",
+            "condition": "日本株・米国株の両方を同時に保有し、合計4銘柄以上保有する",
+            "unlocked": is_global_investor,
+        },
+        {
+            "icon": "🇯🇵",
+            "title": "日本企業サポーター",
+            "desc": "日本の優良企業を数多く応援・保有！",
+            "condition": "日本株を同時に5銘柄以上保有する",
+            "unlocked": held_jp_count >= 5,
+        },
+        {
+            "icon": "🇺🇸",
+            "title": "ウォール街チャレンジャー",
+            "desc": "米国市場の複数の成長企業に本格投資！",
+            "condition": "米国株を同時に4銘柄以上保有する",
+            "unlocked": held_us_count >= 4,
         },
         {
             "icon": "💰",
             "title": "利益確定ハンター",
-            "desc": "買値より高く売却して利益を確定！",
-            "condition": "売却取引でプラスの確定利益を出す",
-            "unlocked": has_realized_profit,
+            "desc": "着実に利益確定を重ねて10万円以上の確定利益を達成！",
+            "condition": "売却取引で累計＋10万円以上の確定利益を出す",
+            "unlocked": realized_profit_total >= 100_000,
+        },
+        {
+            "icon": "🔄",
+            "title": "売買バランス職人",
+            "desc": "買いだけでなく売り判断も重ねて資産を入れ替え！",
+            "condition": "売却取引を累計5回以上行う（利確・損切り問わず）",
+            "unlocked": len(sell_txs) >= 5,
         },
         {
             "icon": "💎",
             "title": "ガチホ（長期保有）職人",
-            "desc": "目先の値動きに動じず7日以上じっくり保有！",
-            "condition": "購入した銘柄を7日以上保有し続ける",
+            "desc": "短期の値動きに動じず2週間以上じっくり長期保有！",
+            "condition": "購入した銘柄を14日（2週間）以上保有し続ける",
             "unlocked": has_long_hold,
         },
         {
             "icon": "⚡",
             "title": "アクティブトレーダー",
-            "desc": "市場のチャンスを捉えて積極的に売買！",
-            "condition": "売買の合計回数が8回以上に達する",
-            "unlocked": len(tx_list) >= 8,
-        },
-        {
-            "icon": "📝",
-            "title": "リサーチの達人",
-            "desc": "すべての売買に根拠（メモ）を記録！",
-            "condition": "3回以上取引し、すべてに投資理由メモを記入する",
-            "unlocked": is_research_master,
+            "desc": "市場の変化を捉えて積極的に売買を実践！",
+            "condition": "売買の合計回数が15回以上に達する",
+            "unlocked": len(tx_list) >= 15,
         },
         {
             "icon": "🏆",
             "title": "資産増加チャンピオン",
-            "desc": "初期資金500万円から＋3%以上の資産増を達成！",
-            "condition": "総資産が515万円（+3.0%）以上になる",
-            "unlocked": growth_pct >= 3.0,
+            "desc": "初期資金500万円から＋5%（25万円増）を達成！",
+            "condition": "総資産が525万円（+5.0%）以上になる",
+            "unlocked": growth_pct >= 5.0,
+        },
+        {
+            "icon": "👑",
+            "title": "大台突破レジェンド",
+            "desc": "初期資金500万円から＋15%（75万円増）を達成した伝説の投資家！",
+            "condition": "総資産が575万円（+15.0%）以上になる",
+            "unlocked": growth_pct >= 15.0,
         },
     ]
 
@@ -2147,7 +2203,7 @@ def main() -> None:
                     with b_cols[b_idx]:
                         st.success(f"**{badge['icon']} {badge['title']}**\n\n{badge['desc']}")
 
-        with st.expander("📋 全8種類のバッジ一覧と獲得条件を見る"):
+        with st.expander(f"📋 全{len(all_badges)}種類のバッジ一覧と獲得条件を見る"):
             badge_table_rows = [
                 {
                     "状態": "✅ 獲得済み" if b["unlocked"] else "🔒 未獲得",
