@@ -1231,7 +1231,51 @@ def main() -> None:
                         st.rerun()
 
                 st.markdown("---")
-                # 4. ZIPから全班一括復元
+                # 4. 各班のチーム名（班名）変更
+                st.markdown("**✏️ 各班のチーム名（班名）変更**")
+                st.caption("生徒が入力ミスをした場合や、後から班名を変更したい場合に修正できます。")
+                target_rename_acc = st.selectbox(
+                    "チーム名を変更する班",
+                    options=list_existing_accounts(),
+                    key="teacher_rename_acc",
+                )
+                target_rename_data = load_account_data(target_rename_acc)
+                new_team_name_by_teacher = st.text_input(
+                    "新しいチーム名",
+                    value=target_rename_data.get("display_name", target_rename_acc),
+                    key=f"teacher_new_team_name_{target_rename_acc}",
+                    placeholder="例: 1年A組_2班",
+                )
+                if st.button("チーム名を変更する", use_container_width=True, key="btn_teacher_rename_team"):
+                    clean_t_name = new_team_name_by_teacher.strip()
+                    if not clean_t_name:
+                        st.error("新しいチーム名を入力してください。")
+                    elif clean_t_name == target_rename_data.get("display_name"):
+                        st.info("現在と同じチーム名です。")
+                    else:
+                        new_t_acc_id = sanitize_account_id(clean_t_name)
+                        if new_t_acc_id != target_rename_acc and get_account_path(new_t_acc_id).exists():
+                            st.error("同じ名前のチームがすでに存在します。別の名前を入力してください。")
+                        else:
+                            old_disp_name = target_rename_data.get("display_name", target_rename_acc)
+                            target_rename_data["display_name"] = clean_t_name
+                            save_account_data(new_t_acc_id, target_rename_data)
+                            if new_t_acc_id != target_rename_acc:
+                                delete_account_data(target_rename_acc)
+                                if target_rename_acc in st.session_state.unlocked_accounts:
+                                    st.session_state.unlocked_accounts.discard(target_rename_acc)
+                                    st.session_state.unlocked_accounts.add(new_t_acc_id)
+                                if st.session_state.current_account_id == target_rename_acc:
+                                    st.session_state.current_account_id = new_t_acc_id
+                                    st.query_params["acc"] = new_t_acc_id
+                                    t_pin_val = str(target_rename_data.get("pin", "")).strip()
+                                    if t_pin_val:
+                                        st.query_params["token"] = make_auth_token(new_t_acc_id, t_pin_val)
+                            st.success(f"「{old_disp_name}」を「{clean_t_name}」に変更しました！")
+                            st.rerun()
+
+                st.markdown("---")
+                # 5. ZIPから全班一括復元
                 st.caption("サーバー再起動時は、保存したZIPから全班を一括復元できます。")
                 uploaded_zip = st.file_uploader(
                     "一括バックアップZIPを選択",
