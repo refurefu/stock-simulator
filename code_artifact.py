@@ -1,11 +1,12 @@
 """
 授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
+- Googleスプレッドシート（GAS）連携によるクラウド完全自動保存・自動復元対応（サーバー再起動でも消えない）
 - 東証の全上場企業（約4,000社）＆ 米国株（NYSE・NASDAQ）の実際の株価とチャートに自動連動
 - ドル円為替レート（USDJPY=X）自動取得による日本円換算売買対応
 - 企業名（名称）検索 ＆ 証券コード・ティッカー検索 ＆ 主要銘柄プリセットに対応
 - ワンクリック株数計算（100万円分・余力の半分・MAX・±10株）＆ お気に入り機能搭載
 - チャート上の平均取得単価（買値）ライン表示 ＆ 2〜4社の値動き比較チャート搭載
-- ポートフォリオ構成ドーナツ円グラフ ＆ 投資スタイル・バッジ（称号）自動判定機能搭載
+- ポートフォリオ構成ドーナツ円グラフ ＆ 全25種類の投資スタイル・バッジ（称号）自動判定機能搭載
 - 班の作成時の数字4桁暗証番号設定 ＆ リロード時のログイン状態維持（ブックマーク対応）
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・チーム名変更・暗証番号確認）搭載
 - 日本標準時（JST / UTC+9）完全対応版
@@ -40,6 +41,7 @@ INITIAL_CASH = 5_000_000
 DEFAULT_DAYS = 90
 DATA_DIR = Path("sim_data")
 TEACHER_CONFIG_PATH = DATA_DIR / "_teacher_config.json"
+CLOUD_CONFIG_PATH = DATA_DIR / "_cloud_config.json"
 
 
 def now_jst() -> datetime:
@@ -221,7 +223,7 @@ def is_us_stock(code: str) -> bool:
 
 
 # ==============================================================================
-# 企業名取得・名称検索・データ永続化ヘルパー
+# 企業名取得・名称検索・クラウド自動保存（Google Apps Script連携）ヘルパー
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def resolve_japanese_company_name(code: str) -> str:
@@ -316,6 +318,123 @@ def ensure_data_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def get_cloud_sync_url() -> str:
+    """Streamlit Secrets またはローカル設定からクラウド自動保存URL（GAS WebアプリURL）を取得する"""
+    try:
+        secret_url = str(st.secrets.get("CLOUD_SYNC_URL", "")).strip()
+        if secret_url.startswith("http"):
+            return secret_url
+    except Exception:
+        pass
+
+    ensure_data_dir()
+    if CLOUD_CONFIG_PATH.exists():
+        try:
+            with open(CLOUD_CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            local_url = str(cfg.get("cloud_sync_url", "")).strip()
+            if local_url.startswith("http"):
+                return local_url
+        except Exception:
+            pass
+    return ""
+
+
+def save_local_cloud_sync_url(url: str) -> None:
+    """教員メニューから入力されたクラウド同期URLをローカル設定にも保存する"""
+    ensure_data_dir()
+    with open(CLOUD_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump({"cloud_sync_url": url.strip()}, f, ensure_ascii=False, indent=2)
+
+
+def _post_to_cloud_api(payload: dict, timeout: float = 8.0) -> dict | None:
+    """Google Apps Script WebアプリにJSONデータを送信し、結果を受け取る"""
+    url = get_cloud_sync_url()
+    if not url:
+        return None
+    try:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "Mozilla/5.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_text = resp.read().decode("utf-8", errors="ignore").strip()
+        if raw_text:
+            return json.loads(raw_text)
+    except Exception as e:
+        st.session_state.last_cloud_error = str(e)
+    return None
+
+
+def sync_all_from_cloud(force: bool = False) -> bool:
+    """クラウド（Googleスプレッドシート）から全班データ・教員設定を取得してローカルへ復元する"""
+    url = get_cloud_sync_url()
+    if not url:
+        return False
+    if not force and st.session_state.get("cloud_synced_once", False):
+        return True
+
+    res = _post_to_cloud_api({"action": "load_all"}, timeout=10.0)
+    if not res or not res.get("ok"):
+        return False
+
+    ensure_data_dir()
+    records = res.get("accounts", {})
+    if isinstance(records, dict):
+        for raw_id, acc_obj in records.items():
+            if raw_id == "_teacher_config" and isinstance(acc_obj, dict):
+                pw = str(acc_obj.get("password", "")).strip()
+                if pw:
+                    with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
+                        json.dump({"password": pw}, f, ensure_ascii=False, indent=2)
+                continue
+
+            if isinstance(acc_obj, dict) and "cash" in acc_obj and "portfolio" in acc_obj:
+                clean_id = sanitize_account_id(raw_id)
+                if "favorites" not in acc_obj or not isinstance(acc_obj["favorites"], list):
+                    acc_obj["favorites"] = []
+                path = DATA_DIR / f"{clean_id}.json"
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(acc_obj, f, ensure_ascii=False, indent=2)
+
+    st.session_state.cloud_synced_once = True
+    st.session_state.last_cloud_error = ""
+    return True
+
+
+def push_account_to_cloud(account_id: str, data: dict) -> bool:
+    """特定の班データをクラウド（Googleスプレッドシート）に即時保存する"""
+    if not get_cloud_sync_url():
+        return False
+    res = _post_to_cloud_api(
+        {
+            "action": "save_account",
+            "account_id": account_id,
+            "display_name": data.get("display_name", account_id),
+            "updated_at": now_jst().strftime("%Y-%m-%d %H:%M:%S"),
+            "data": data,
+        },
+        timeout=8.0,
+    )
+    ok = bool(res and res.get("ok"))
+    if ok:
+        st.session_state.last_cloud_error = ""
+    return ok
+
+
+def delete_account_from_cloud(account_id: str) -> None:
+    """クラウド側から指定された班のデータを削除する"""
+    if not get_cloud_sync_url():
+        return
+    _post_to_cloud_api({"action": "delete_account", "account_id": account_id}, timeout=6.0)
+
+
 def sanitize_account_id(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())
     return cleaned or "default_group"
@@ -353,10 +472,22 @@ def load_teacher_password() -> str:
 
 
 def save_teacher_password(password: str) -> None:
-    """教員用管理メニューのパスワードを保存する"""
+    """教員用管理メニューのパスワードをローカルおよびクラウドに保存する"""
     ensure_data_dir()
+    clean_pw = password.strip()
     with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump({"password": password.strip()}, f, ensure_ascii=False, indent=2)
+        json.dump({"password": clean_pw}, f, ensure_ascii=False, indent=2)
+    if get_cloud_sync_url():
+        _post_to_cloud_api(
+            {
+                "action": "save_account",
+                "account_id": "_teacher_config",
+                "display_name": "教員設定",
+                "updated_at": now_jst().strftime("%Y-%m-%d %H:%M:%S"),
+                "data": {"password": clean_pw},
+            },
+            timeout=6.0,
+        )
 
 
 def build_all_accounts_zip() -> tuple[bytes, int]:
@@ -374,7 +505,7 @@ def build_all_accounts_zip() -> tuple[bytes, int]:
 
 
 def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
-    """ZIPファイル内の全班JSONデータを一括復元し、復元した班数を返す"""
+    """ZIPファイル内の全班JSONデータを一括復元し、クラウドにも同期する"""
     ensure_data_dir()
     restored_count = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
@@ -388,7 +519,7 @@ def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
             parsed = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(parsed, dict) and "cash" in parsed and "portfolio" in parsed:
                 acc_id = sanitize_account_id(base_stem)
-                save_account_data(acc_id, parsed)
+                save_account_data(acc_id, parsed, sync_cloud=True)
                 restored_count += 1
     return restored_count
 
@@ -426,24 +557,27 @@ def load_account_data(account_id: str) -> dict:
         except Exception:
             pass
     default_data = create_default_account_data(account_id, pin="")
-    save_account_data(account_id, default_data)
+    save_account_data(account_id, default_data, sync_cloud=False)
     return default_data
 
 
-def save_account_data(account_id: str, data: dict) -> None:
+def save_account_data(account_id: str, data: dict, sync_cloud: bool = True) -> None:
     path = get_account_path(account_id)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    if sync_cloud:
+        push_account_to_cloud(account_id, data)
 
 
 def delete_account_data(account_id: str) -> None:
     path = get_account_path(account_id)
     if path.exists():
         path.unlink()
+    delete_account_from_cloud(account_id)
 
 
 def rename_account(old_id: str, new_display_name: str) -> tuple[bool, str, str]:
-    """班のチーム名を変更し、必要に応じてファイルIDも安全に移行する"""
+    """班のチーム名を変更し、必要に応じてファイルIDとクラウドデータも安全に移行する"""
     clean_display = new_display_name.strip()
     if not clean_display:
         return False, old_id, "新しいチーム名を入力してください。"
@@ -455,7 +589,7 @@ def rename_account(old_id: str, new_display_name: str) -> tuple[bool, str, str]:
 
     acc_data = load_account_data(old_id)
     acc_data["display_name"] = clean_display
-    save_account_data(new_id, acc_data)
+    save_account_data(new_id, acc_data, sync_cloud=True)
     if new_id != old_id:
         delete_account_data(old_id)
 
@@ -598,7 +732,6 @@ def build_candlestick_chart(
         )
     )
 
-    # 保有中の銘柄であれば、平均取得単価（買値）の水平ラインを表示
     if avg_buy_price is not None and avg_buy_price > 0:
         buy_label = (
             f"平均買値目安: ${avg_buy_price:,.2f}"
@@ -676,16 +809,16 @@ def build_portfolio_donut_chart(cash: float, held_items: list[dict], total_asset
     labels = ["現金（買付余力）"]
     values = [max(0, round(cash))]
     palette = [
-        "#94a3b8",  # 現金: グレー
-        "#2563eb",  # ブルー
-        "#10b981",  # エメラルド
-        "#f59e0b",  # アンバー
-        "#8b5cf6",  # パープル
-        "#ec4899",  # ピンク
-        "#06b6d4",  # シアン
-        "#f97316",  # オレンジ
-        "#14b8a6",  # ティール
-        "#6366f1",  # インディゴ
+        "#94a3b8",
+        "#2563eb",
+        "#10b981",
+        "#f59e0b",
+        "#8b5cf6",
+        "#ec4899",
+        "#06b6d4",
+        "#f97316",
+        "#14b8a6",
+        "#6366f1",
     ]
 
     for item in sorted(held_items, key=lambda x: x["eval_val"], reverse=True):
@@ -804,7 +937,6 @@ def evaluate_investment_badges(
     held_jp_count = sum(1 for c in held_codes if not is_us_stock(c))
     held_us_count = sum(1 for c in held_codes if is_us_stock(c))
 
-    # 移動平均取得単価を追跡し、確定損益・押し目買い・損切り・ヒット銘柄を判定
     avg_cost_tracker: dict[str, tuple[int, float]] = {}
     realized_profit_total = 0.0
     has_dip_buy = False
@@ -849,7 +981,6 @@ def evaluate_investment_badges(
                     has_super_hit_stock = True
             avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
 
-    # 保有中銘柄の含み益率（+15% / +30%以上）および均等分散チェック
     max_single_ratio = 0.0
     for c in held_codes:
         pos = portfolio.get(c, {})
@@ -895,7 +1026,6 @@ def evaluate_investment_badges(
                     if avg_p > 0 and (cur_p - avg_p) / avg_p >= 0.10:
                         has_diamond_hand = True
 
-    # 自動付与される米国株レート注記を除き、生徒自身が投資理由メモを書いた累計回数をカウント
     user_memo_count = 0
     for tx in tx_list:
         raw_memo = str(tx.get("memo", ""))
@@ -1193,10 +1323,11 @@ def render_ranking_section(current_display_name: str = "") -> None:
         st.caption("全班の最新現実株価をもとに総資産をリアルタイム集計しています（※保有銘柄の中身は非公開です）。")
     with r_head2:
         if st.button("🔄 ランキングを最新化", key="refresh_ranking_btn", use_container_width=True):
+            sync_all_from_cloud(force=True)
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
             fetch_usdjpy_rate.clear()
-            st.toast("最新株価でランキングを再集計しました！", icon="🏆")
+            st.toast("最新株価・クラウドデータでランキングを再集計しました！", icon="🏆")
             st.rerun()
 
     with st.spinner("全班の最新資産を集計中..."):
@@ -1257,6 +1388,12 @@ def main() -> None:
     if "teacher_unlocked" not in st.session_state:
         st.session_state.teacher_unlocked = False
 
+    # 初回アクセス時にクラウド（Googleスプレッドシート）から全班データを自動復元
+    cloud_url = get_cloud_sync_url()
+    if cloud_url and not st.session_state.get("cloud_synced_once", False):
+        with st.spinner("☁️ クラウドから全班の保存データを読み込み中..."):
+            sync_all_from_cloud(force=True)
+
     accounts = list_existing_accounts()
     if "current_account_id" not in st.session_state or st.session_state.current_account_id not in accounts:
         st.session_state.current_account_id = accounts[0]
@@ -1289,17 +1426,27 @@ def main() -> None:
         st.markdown("## 📈 株式投資シミュレーター")
         st.caption(f"🕒 現在時刻 (JST): {now_jst().strftime('%Y/%m/%d %H:%M')} ｜ 💵 1ドル = {usdjpy_rate:.2f}円")
 
-        if st.button("🔄 最新株価に更新", use_container_width=True):
+        # クラウド自動保存ステータス表示
+        if cloud_url:
+            if st.session_state.get("last_cloud_error"):
+                st.warning("⚠️ クラウド同期で通信エラーが発生しました。下のボタンで再同期できます。")
+            else:
+                st.success("☁️ クラウド自動保存：ON（データ保護中）")
+        else:
+            st.warning("⚠️ 一時保存モード：数時間アクセスがないとサーバー再起動でリセットされます（下の教員メニューからGoogleスプレッドシート連携を設定すると永久保存されます）。")
+
+        if st.button("🔄 最新株価・クラウド同期を更新", use_container_width=True):
+            if cloud_url:
+                sync_all_from_cloud(force=True)
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
             fetch_usdjpy_rate.clear()
-            st.toast("最新株価・為替レートを再取得しました！", icon="🔄")
+            st.toast("最新株価・クラウド保存データを同期しました！", icon="🔄")
             st.rerun()
 
         st.divider()
         st.markdown("### 👥 生徒・班アカウント")
 
-        # チーム検索フィルター
         team_filter_q = st.text_input(
             "🔍 チーム名・クラス名で絞り込み",
             placeholder="例: 1年A組、3班、佐藤",
@@ -1349,7 +1496,6 @@ def main() -> None:
         saved_pin = str(data.get("pin", "")).strip()
         is_unlocked = (not saved_pin) or (current_id in st.session_state.unlocked_accounts)
 
-        # ロック状態と解除・再ロック操作
         if not is_unlocked:
             st.warning("🔒 この班は4桁の暗証番号でロックされています。")
             pin_try = st.text_input("4桁の暗証番号を入力", type="password", max_chars=4, key=f"pin_input_{current_id}")
@@ -1378,7 +1524,6 @@ def main() -> None:
                         pass
                     st.rerun()
 
-            # チーム名変更機能
             with st.expander("✏️ チーム名（班名）を変更する"):
                 new_team_name = st.text_input(
                     "新しいチーム名",
@@ -1403,7 +1548,6 @@ def main() -> None:
                     else:
                         st.error(msg_ren)
 
-        # 新しい生徒・班を追加する
         with st.expander("➕ 新しい生徒・班を追加する"):
             new_acc_name = st.text_input("クラス・班名", placeholder="例: 1年A組 2班", key="new_acc_name_input")
             new_acc_pin = st.text_input("暗証番号（数字4桁・推奨）", max_chars=4, placeholder="例: 1234", key="new_acc_pin_input")
@@ -1420,7 +1564,7 @@ def main() -> None:
                         st.error("同じ名前の班がすでに存在します。")
                     else:
                         new_data = create_default_account_data(clean_new_name, pin=clean_pin)
-                        save_account_data(new_id, new_data)
+                        save_account_data(new_id, new_data, sync_cloud=True)
                         st.session_state.current_account_id = new_id
                         st.session_state.unlocked_accounts.add(new_id)
                         try:
@@ -1435,7 +1579,6 @@ def main() -> None:
                         st.rerun()
 
         if is_unlocked:
-            # 運用期間設定
             with st.expander("📅 運用期間設定（3ヶ月）"):
                 s_date_val = date.fromisoformat(data.get("start_date", today_jst().isoformat()))
                 e_date_val = date.fromisoformat(data.get("end_date", (today_jst() + timedelta(days=DEFAULT_DAYS)).isoformat()))
@@ -1447,13 +1590,12 @@ def main() -> None:
                     else:
                         data["start_date"] = new_s_date.isoformat()
                         data["end_date"] = new_e_date.isoformat()
-                        save_account_data(current_id, data)
+                        save_account_data(current_id, data, sync_cloud=True)
                         st.success("運用期間を更新しました。")
                         st.rerun()
 
-            # バックアップ（JSON保存・復元）
-            with st.expander("💾 データのバックアップ・復元"):
-                st.caption("授業の終わりにJSONを保存しておくと、次回いつでも続きから再開できます。")
+            with st.expander("💾 手動バックアップ・復元 (JSON)"):
+                st.caption("万が一のための手元バックアップです。保存したJSONからいつでも復元できます。")
                 json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
                 st.download_button(
                     label="📥 今日のデータを保存 (JSON)",
@@ -1467,7 +1609,7 @@ def main() -> None:
                     try:
                         restored = json.loads(uploaded_json.read().decode("utf-8"))
                         if isinstance(restored, dict) and "cash" in restored and "portfolio" in restored:
-                            save_account_data(current_id, restored)
+                            save_account_data(current_id, restored, sync_cloud=True)
                             st.success("データを復元しました！")
                             st.rerun()
                         else:
@@ -1517,6 +1659,36 @@ def main() -> None:
                         pass
                     st.rerun()
 
+                # ☁️ クラウド自動保存（Googleスプレッドシート）設定
+                st.markdown("**☁️ クラウド自動保存（永久保存）設定**")
+                if cloud_url:
+                    st.caption("✅ Googleスプレッドシートと連携中です。サーバーが再起動しても全班のデータが自動復元されます。")
+                    if st.button("📤 現在の全班データをクラウドへ強制送信", use_container_width=True):
+                        pushed_cnt = 0
+                        for a_id in list_existing_accounts():
+                            if push_account_to_cloud(a_id, load_account_data(a_id)):
+                                pushed_cnt += 1
+                        save_teacher_password(teacher_pw)
+                        st.success(f"{pushed_cnt}班のデータをクラウドへ保存しました！")
+                else:
+                    st.caption("Streamlit CloudのSecretsに `CLOUD_SYNC_URL` を設定すると、再起動後もデータが消えなくなります（手順は右側のガイドを参照）。")
+                    input_gas_url = st.text_input(
+                        "GAS WebアプリURL（お試し接続用）",
+                        placeholder="https://script.google.com/macros/s/.../exec",
+                        key="teacher_gas_url_input",
+                    )
+                    if st.button("URLを接続してクラウド同期テスト", use_container_width=True):
+                        if input_gas_url.strip().startswith("https://script.google.com/"):
+                            save_local_cloud_sync_url(input_gas_url.strip())
+                            if sync_all_from_cloud(force=True):
+                                st.success("クラウド接続に成功しました！StreamlitのSecretsにも設定しておくと完全に永久化されます。")
+                                st.rerun()
+                            else:
+                                st.error("接続できませんでした。GASのデプロイ設定（全員/Anyone）を確認してください。")
+                        else:
+                            st.error("正しいGoogle Apps ScriptのURLを入力してください。")
+
+                st.divider()
                 # 全班一括ZIPバックアップ・復元
                 st.markdown("**📦 全班データ一括バックアップ**")
                 zip_data, zip_cnt = build_all_accounts_zip()
@@ -1579,7 +1751,7 @@ def main() -> None:
                         st.error("数字4桁で入力してください。")
                     else:
                         m_data["pin"] = rp
-                        save_account_data(target_manage_id, m_data)
+                        save_account_data(target_manage_id, m_data, sync_cloud=True)
                         st.success("暗証番号を更新しました。")
                         st.rerun()
 
@@ -1640,7 +1812,7 @@ def main() -> None:
     remaining_days = (date.fromisoformat(end_date_str) - today_jst()).days
     is_expired = remaining_days < 0
 
-    # 本日の総資産推移を自動記録
+    # 本日の総資産推移を自動記録（日次更新時のみクラウドにも同期）
     hist_list: list[dict] = data.get("history", [])
     today_entry = {
         "date": today_str,
@@ -1652,11 +1824,11 @@ def main() -> None:
         if hist_list[-1] != today_entry:
             hist_list[-1] = today_entry
             data["history"] = hist_list
-            save_account_data(current_id, data)
+            save_account_data(current_id, data, sync_cloud=False)
     else:
         hist_list.append(today_entry)
         data["history"] = hist_list
-        save_account_data(current_id, data)
+        save_account_data(current_id, data, sync_cloud=True)
 
     # 上部サマリーバー
     st.markdown(f"### 🏫 {data['display_name']} の運用ダッシュボード")
@@ -1875,7 +2047,7 @@ def main() -> None:
                                 favorites.append(stock_res["code"])
                                 st.toast(f"{disp_name} をお気に入りに登録しました！", icon="⭐")
                             data["favorites"] = favorites
-                            save_account_data(st.session_state.current_account_id, data)
+                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
                             st.rerun()
 
                     p1, p2, p3, p4 = st.columns(4)
@@ -1895,7 +2067,6 @@ def main() -> None:
                         p3.metric("高値", f"¥{stock_res['high']:,.1f}")
                         p4.metric("安値", f"¥{stock_res['low']:,.1f}")
 
-                    # 最新ニュースボタン（Yahoo!ファイナンス）
                     news_url = (
                         f"https://finance.yahoo.co.jp/quote/{stock_res['code']}/news"
                         if res_is_us
@@ -2099,7 +2270,7 @@ def main() -> None:
                                     "memo": final_memo,
                                 }
                             )
-                            save_account_data(st.session_state.current_account_id, data)
+                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
                             st.success(f"{disp_name} を {shares_input:,}株 購入しました！")
                             st.rerun()
                     else:
@@ -2125,7 +2296,7 @@ def main() -> None:
                                     "memo": final_memo,
                                 }
                             )
-                            save_account_data(st.session_state.current_account_id, data)
+                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
                             st.success(f"{disp_name} を {shares_input:,}株 売却しました！")
                             st.rerun()
 
@@ -2144,7 +2315,6 @@ def main() -> None:
         def _build_compare_option_label(c_code: str) -> str:
             return f"{c_code} : {resolve_japanese_company_name(c_code)}"
 
-        # 1. 企業名・コード検索から比較対象を追加するエリア
         st.markdown("**🔍 企業名・コードで検索して比較対象に追加（東証 約4,000社 ＆ 米国株対応）**")
         s_col1, s_col2, s_col3 = st.columns([1.4, 1.6, 0.8], gap="small")
         with s_col1:
@@ -2211,7 +2381,6 @@ def main() -> None:
                 args=(selected_add_opt,),
             )
 
-        # 2. 選択中の比較企業マルチセレクト（候補プールにも主要130社以上を収録）
         candidate_codes: list[str] = []
         seen_cand: set[str] = set()
         for c in (
@@ -2326,7 +2495,6 @@ def main() -> None:
     # タブ3：ポートフォリオ・資産推移
     # ==========================================================================
     with tab_portfolio:
-        # 🏅 投資スタイル・バッジ（称号）セクション
         st.subheader("🏅 獲得した投資スタイル・バッジ（称号）")
         all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash, latest_prices)
         unlocked_badges = [b for b in all_badges if b["unlocked"]]
@@ -2544,7 +2712,7 @@ def main() -> None:
                             "memo": quick_sell_memo.strip(),
                         }
                     )
-                    save_account_data(st.session_state.current_account_id, data)
+                    save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
                     st.success(f"{sell_info['name']} を {quick_sell_shares:,}株 売却しました！")
                     st.rerun()
 
