@@ -399,6 +399,8 @@ def sync_all_from_cloud(force: bool = False) -> bool:
                 clean_id = sanitize_account_id(raw_id)
                 if "favorites" not in acc_obj or not isinstance(acc_obj["favorites"], list):
                     acc_obj["favorites"] = []
+                if "unlocked_badges" not in acc_obj or not isinstance(acc_obj["unlocked_badges"], list):
+                    acc_obj["unlocked_badges"] = []
                 path = DATA_DIR / f"{clean_id}.json"
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(acc_obj, f, ensure_ascii=False, indent=2)
@@ -536,6 +538,7 @@ def create_default_account_data(display_name: str, pin: str = "") -> dict:
         "start_date": today_str,
         "end_date": end_str,
         "favorites": [],
+        "unlocked_badges": [],
         "portfolio": {},
         "transactions": [],
         "history": [
@@ -553,6 +556,8 @@ def load_account_data(account_id: str) -> dict:
             if isinstance(data, dict) and "cash" in data:
                 if "favorites" not in data or not isinstance(data["favorites"], list):
                     data["favorites"] = []
+                if "unlocked_badges" not in data or not isinstance(data["unlocked_badges"], list):
+                    data["unlocked_badges"] = []
                 return data
         except Exception:
             pass
@@ -1043,7 +1048,7 @@ def evaluate_investment_badges(
 
     growth_pct = ((total_asset - initial_cash) / initial_cash * 100.0) if initial_cash > 0 else 0.0
 
-    return [
+    raw_badges = [
         {
             "icon": "🌱",
             "title": "投資家デビュー",
@@ -1221,16 +1226,42 @@ def evaluate_investment_badges(
         },
     ]
 
+    # 一度獲得したバッジは、その後条件を満たさなくなっても永久に保持する
+    saved_unlocked: list[str] = list(data.get("unlocked_badges", []))
+    saved_set = set(saved_unlocked)
+    for b in raw_badges:
+        if b["unlocked"] or b["title"] in saved_set:
+            b["unlocked"] = True
+            if b["title"] not in saved_set:
+                saved_unlocked.append(b["title"])
+                saved_set.add(b["title"])
+    data["unlocked_badges"] = saved_unlocked
+    return raw_badges
+
+
+def sync_account_badges(
+    data: dict,
+    held_codes: tuple[str, ...],
+    total_asset: float,
+    initial_cash: float,
+    latest_prices: dict[str, float] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """バッジ判定を行い、全バッジ一覧と今回新たに獲得したバッジ一覧を返す"""
+    before_set = set(data.get("unlocked_badges", []))
+    all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash, latest_prices)
+    newly_unlocked = [b for b in all_badges if b["unlocked"] and b["title"] not in before_set]
+    return all_badges, newly_unlocked
+
 
 def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]]:
     """全班の各種バッジ保有班数・総班数・各班の獲得バッジ数を集計して返す"""
     account_ids = list_existing_accounts()
-    accounts_data: list[dict] = []
+    accounts_data: list[tuple[str, dict]] = []
     all_codes: set[str] = set()
 
     for acc_id in account_ids:
         acc_data = load_account_data(acc_id)
-        accounts_data.append(acc_data)
+        accounts_data.append((acc_id, acc_data))
         for code, pos in acc_data.get("portfolio", {}).items():
             if int(pos.get("shares", 0)) > 0:
                 all_codes.add(code)
@@ -1240,7 +1271,7 @@ def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]
     badge_holder_counts: dict[str, int] = {}
     team_badge_counts: dict[str, int] = {}
 
-    for acc_data in accounts_data:
+    for acc_id, acc_data in accounts_data:
         cash_val = float(acc_data.get("cash", INITIAL_CASH))
         init_val = float(acc_data.get("initial_cash", INITIAL_CASH))
         port = acc_data.get("portfolio", {})
@@ -1253,7 +1284,9 @@ def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]
             stock_val += cur_p * int(pos.get("shares", 0))
 
         tot_asset = cash_val + stock_val
-        badges = evaluate_investment_badges(acc_data, held_c, tot_asset, init_val, latest_prices)
+        badges, newly = sync_account_badges(acc_data, held_c, tot_asset, init_val, latest_prices)
+        if newly:
+            save_account_data(acc_id, acc_data, sync_cloud=False)
 
         unlocked_cnt = 0
         for b in badges:
@@ -1900,6 +1933,15 @@ def main() -> None:
         hist_list.append(today_entry)
         data["history"] = hist_list
         save_account_data(current_id, data, sync_cloud=True)
+
+    # バッジ獲得状況を判定し、新規獲得があればデータ（およびクラウド）へ永久保存
+    all_badges, newly_unlocked_badges = sync_account_badges(
+        data, held_codes, total_asset, initial_cash, latest_prices
+    )
+    if newly_unlocked_badges:
+        save_account_data(current_id, data, sync_cloud=True)
+        for nb in newly_unlocked_badges:
+            st.toast(f"🏅 新しい称号「{nb['icon']} {nb['title']}」を獲得しました！（永久保存）", icon="🎉")
 
     # 上部サマリーバー
     st.markdown(f"### 🏫 {data['display_name']} の運用ダッシュボード")
@@ -2567,7 +2609,6 @@ def main() -> None:
     # ==========================================================================
     with tab_portfolio:
         st.subheader("🏅 獲得した投資スタイル・バッジ（称号）")
-        all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash, latest_prices)
         badge_holder_counts, total_teams_cnt, _ = compute_all_teams_badge_stats()
         unlocked_badges = [b for b in all_badges if b["unlocked"]]
 
