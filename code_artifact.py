@@ -1222,6 +1222,54 @@ def evaluate_investment_badges(
     ]
 
 
+def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]]:
+    """全班の各種バッジ保有班数・総班数・各班の獲得バッジ数を集計して返す"""
+    account_ids = list_existing_accounts()
+    accounts_data: list[dict] = []
+    all_codes: set[str] = set()
+
+    for acc_id in account_ids:
+        acc_data = load_account_data(acc_id)
+        accounts_data.append(acc_data)
+        for code, pos in acc_data.get("portfolio", {}).items():
+            if int(pos.get("shares", 0)) > 0:
+                all_codes.add(code)
+
+    latest_prices = fetch_latest_prices_batch(tuple(sorted(all_codes))) if all_codes else {}
+
+    badge_holder_counts: dict[str, int] = {}
+    team_badge_counts: dict[str, int] = {}
+
+    for acc_data in accounts_data:
+        cash_val = float(acc_data.get("cash", INITIAL_CASH))
+        init_val = float(acc_data.get("initial_cash", INITIAL_CASH))
+        port = acc_data.get("portfolio", {})
+        held_c = tuple(sorted([c for c, p in port.items() if int(p.get("shares", 0)) > 0]))
+
+        stock_val = 0.0
+        for code in held_c:
+            pos = port[code]
+            cur_p = float(latest_prices.get(code, pos.get("avg_price", 0.0)))
+            stock_val += cur_p * int(pos.get("shares", 0))
+
+        tot_asset = cash_val + stock_val
+        badges = evaluate_investment_badges(acc_data, held_c, tot_asset, init_val, latest_prices)
+
+        unlocked_cnt = 0
+        for b in badges:
+            b_title = b["title"]
+            if b_title not in badge_holder_counts:
+                badge_holder_counts[b_title] = 0
+            if b["unlocked"]:
+                badge_holder_counts[b_title] += 1
+                unlocked_cnt += 1
+
+        disp_name = str(acc_data.get("display_name", "名称未設定"))
+        team_badge_counts[disp_name] = unlocked_cnt
+
+    return badge_holder_counts, len(accounts_data), team_badge_counts
+
+
 def compute_class_ranking() -> pd.DataFrame:
     """全班の最新株価に基づく総資産・損益率を計算し、順位付きDataFrameを返す"""
     account_ids = list_existing_accounts()
@@ -1332,6 +1380,7 @@ def render_ranking_section(current_display_name: str = "") -> None:
 
     with st.spinner("全班の最新資産を集計中..."):
         rank_df = compute_class_ranking()
+        badge_holder_counts, total_teams_cnt, team_badge_counts = compute_all_teams_badge_stats()
 
     if rank_df.empty:
         st.info("まだ班のデータがありません。")
@@ -1368,6 +1417,7 @@ def render_ranking_section(current_display_name: str = "") -> None:
                 "総資産": f"¥{row['total_asset']:,}",
                 "通算損益": f"{row['profit_loss']:+,}円",
                 "通算損益率": f"{row['profit_rate']:+.2f}%",
+                "獲得バッジ": f"{team_badge_counts.get(row['display_name'], 0)}個",
                 "保有銘柄数": f"{int(row['holdings_count'])}銘柄",
                 "取引回数": f"{int(row['tx_count'])}回",
             }
@@ -1377,6 +1427,27 @@ def render_ranking_section(current_display_name: str = "") -> None:
 
     if len(rank_df) >= 2:
         st.plotly_chart(build_ranking_bar_chart(rank_df), use_container_width=True, config=PLOTLY_CONFIG)
+
+    st.divider()
+    st.subheader("🏅 各種バッジ（称号）のクラス内保有班数")
+    st.caption(f"全 {total_teams_cnt} 班のうち、各バッジを何班が獲得しているかの集計一覧です。")
+
+    sample_badges = evaluate_investment_badges(
+        create_default_account_data("sample"), (), float(INITIAL_CASH), float(INITIAL_CASH), {}
+    )
+    badge_summary_rows = []
+    for b in sample_badges:
+        cnt = badge_holder_counts.get(b["title"], 0)
+        rate = (cnt / total_teams_cnt * 100.0) if total_teams_cnt > 0 else 0.0
+        badge_summary_rows.append(
+            {
+                "バッジ（称号）": f"{b['icon']} {b['title']}",
+                "保有班数": f"{cnt} / {total_teams_cnt} 班",
+                "獲得率": f"{rate:.0f}%",
+                "獲得条件": b["condition"],
+            }
+        )
+    st.dataframe(pd.DataFrame(badge_summary_rows), use_container_width=True, hide_index=True)
 
 
 # ==============================================================================
@@ -2497,6 +2568,7 @@ def main() -> None:
     with tab_portfolio:
         st.subheader("🏅 獲得した投資スタイル・バッジ（称号）")
         all_badges = evaluate_investment_badges(data, held_codes, total_asset, initial_cash, latest_prices)
+        badge_holder_counts, total_teams_cnt, _ = compute_all_teams_badge_stats()
         unlocked_badges = [b for b in all_badges if b["unlocked"]]
 
         if not unlocked_badges:
@@ -2507,10 +2579,15 @@ def main() -> None:
                 b_chunk = unlocked_badges[b_start : b_start + 3]
                 b_cols = st.columns(3)
                 for b_idx, badge in enumerate(b_chunk):
+                    holder_cnt = badge_holder_counts.get(badge["title"], 1)
                     with b_cols[b_idx]:
-                        st.success(f"**{badge['icon']} {badge['title']}**\n\n{badge['desc']}")
+                        st.success(
+                            f"**{badge['icon']} {badge['title']}**\n\n"
+                            f"{badge['desc']}\n\n"
+                            f"👥 クラス内保有班数：**{holder_cnt} / {total_teams_cnt} 班**"
+                        )
 
-        with st.expander(f"📋 全{len(all_badges)}種類のバッジ一覧と獲得条件を見る"):
+        with st.expander(f"📋 全{len(all_badges)}種類のバッジ一覧と獲得条件・保有班数を見る"):
             badge_filter = st.radio(
                 "表示フィルター",
                 options=["すべて表示", "🔒 未獲得のみ", "✅ 獲得済みのみ"],
@@ -2531,10 +2608,18 @@ def main() -> None:
                     pair = filtered_badges[idx_b : idx_b + 2]
                     pair_cols = st.columns(2)
                     for col_i, b in enumerate(pair):
+                        holder_cnt = badge_holder_counts.get(b["title"], 0)
+                        holder_rate = (holder_cnt / total_teams_cnt * 100.0) if total_teams_cnt > 0 else 0.0
+                        holder_text = (
+                            f"{holder_cnt} / {total_teams_cnt} 班（{holder_rate:.0f}%）"
+                            if holder_cnt > 0
+                            else f"0 / {total_teams_cnt} 班（まだ獲得班なし！）"
+                        )
                         with pair_cols[col_i]:
                             with st.container(border=True):
                                 status_tag = "✅ 獲得済み" if b["unlocked"] else "🔒 未獲得"
                                 st.markdown(f"**{b['icon']} {b['title']}**　`{status_tag}`")
+                                st.markdown(f"👥 **保有している班数**：{holder_text}")
                                 st.markdown(f"🎯 **獲得条件**：{b['condition']}")
                                 st.caption(b["desc"])
 
