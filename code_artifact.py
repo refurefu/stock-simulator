@@ -6,7 +6,7 @@
 - 企業名（名称）検索 ＆ 証券コード・ティッカー検索 ＆ 主要銘柄プリセットに対応
 - ワンクリック株数計算（100万円分・余力の半分・MAX・±10株）＆ お気に入り機能搭載
 - チャート上の平均取得単価（買値）ライン表示 ＆ 2〜4社の値動き比較チャート搭載
-- ポートフォリオ構成ドーナツ円グラフ ＆ 全25種類の投資スタイル・バッジ（称号）自動判定機能搭載
+- ポートフォリオ構成ドーナツ円グラフ ＆ 全30種類の投資スタイル・バッジ（称号）自動判定機能搭載
 - 班の作成時の数字4桁暗証番号設定 ＆ リロード時のログイン状態維持（ブックマーク対応）
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・チーム名変更・暗証番号確認）搭載
 - 日本標準時（JST / UTC+9）完全対応版
@@ -943,11 +943,16 @@ def evaluate_investment_badges(
     held_us_count = sum(1 for c in held_codes if is_us_stock(c))
 
     avg_cost_tracker: dict[str, tuple[int, float]] = {}
+    buy_count_by_code: dict[str, int] = {}
     realized_profit_total = 0.0
     has_dip_buy = False
+    has_trend_buy = False
+    has_rest_market = False
+    had_any_position = False
     has_smart_stop_loss = False
     has_hit_stock = False
     has_super_hit_stock = False
+    has_big_gain_300k = False
     win_sell_count = 0
     total_sell_count = 0
     trade_dates: set[str] = set()
@@ -964,17 +969,25 @@ def evaluate_investment_badges(
         cleaned_memo = re.sub(r"\[米国株.*?\]", "", raw_memo).strip()
 
         if tx.get("type") == "購入" and sh > 0:
+            buy_count_by_code[c] = buy_count_by_code.get(c, 0) + 1
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, 0.0))
-            if cur_sh > 0 and cur_avg > 0 and pr < cur_avg:
-                has_dip_buy = True
+            if cur_sh > 0 and cur_avg > 0:
+                if pr < cur_avg:
+                    has_dip_buy = True
+                elif pr > cur_avg:
+                    has_trend_buy = True
             new_sh = cur_sh + sh
             new_avg = ((cur_sh * cur_avg) + (sh * pr)) / new_sh
             avg_cost_tracker[c] = (new_sh, new_avg)
+            had_any_position = True
         elif tx.get("type") == "売却" and sh > 0:
             cur_sh, cur_avg = avg_cost_tracker.get(c, (0, pr))
             total_sell_count += 1
             if cur_avg > 0:
-                realized_profit_total += (pr - cur_avg) * sh
+                trade_profit = (pr - cur_avg) * sh
+                realized_profit_total += trade_profit
+                if trade_profit >= 300_000:
+                    has_big_gain_300k = True
                 if pr > cur_avg:
                     win_sell_count += 1
                 if pr < cur_avg and cleaned_memo:
@@ -985,6 +998,13 @@ def evaluate_investment_badges(
                 if gain_rate >= 0.30:
                     has_super_hit_stock = True
             avg_cost_tracker[c] = (max(0, cur_sh - sh), cur_avg)
+            if had_any_position and sum(v[0] for v in avg_cost_tracker.values()) == 0:
+                has_rest_market = True
+
+    if had_any_position and len(held_codes) == 0:
+        has_rest_market = True
+
+    has_dca_buy = any(cnt >= 3 for cnt in buy_count_by_code.values())
 
     max_single_ratio = 0.0
     for c in held_codes:
@@ -998,6 +1018,8 @@ def evaluate_investment_badges(
                 has_hit_stock = True
             if hold_gain_rate >= 0.30:
                 has_super_hit_stock = True
+            if sh > 0 and (cur_p - avg_p) * sh >= 300_000:
+                has_big_gain_300k = True
         if total_asset > 0 and sh > 0:
             ratio = (cur_p * sh) / total_asset
             if ratio > max_single_ratio:
@@ -1224,6 +1246,34 @@ def evaluate_investment_badges(
             "condition": "総資産が625万円（+25.0%）以上になる",
             "unlocked": growth_pct >= 25.0,
         },
+        {
+            "icon": "🏗️",
+            "title": "コツコツ買い増し実践者（時間分散）",
+            "desc": "タイミングを分けて少しずつ買い増す時間分散投資を実践！",
+            "condition": "同じ銘柄を累計3回以上に分けて購入する",
+            "unlocked": has_dca_buy,
+        },
+        {
+            "icon": "📈",
+            "title": "順張り（トレンドフォロー）マスター",
+            "desc": "上昇トレンドに乗っている銘柄をさらに買い増して利益を伸ばす戦略を実践！",
+            "condition": "保有中の銘柄を、自分の平均取得単価より高い株価で追加購入する",
+            "unlocked": has_trend_buy,
+        },
+        {
+            "icon": "🧭",
+            "title": "「休むも相場」の冷静な判断者",
+            "desc": "一度すべての保有株を精算して現金100%に戻し、次の好機を冷静に見極め！",
+            "condition": "一度でも株を購入したあと、保有銘柄をすべて売却して現金100%に戻す",
+            "unlocked": has_rest_market,
+        },
+        {
+            "icon": "💎",
+            "title": "1撃＋30万円のビッグゲイン",
+            "desc": "1つの銘柄から＋30万円以上の大きな利益を生み出すことに成功！",
+            "condition": "1つの銘柄で、＋30万円以上の含み益または確定利益を出す",
+            "unlocked": has_big_gain_300k,
+        },
     ]
 
     # 一度獲得したバッジは、その後条件を満たさなくなっても永久に保持する
@@ -1232,9 +1282,23 @@ def evaluate_investment_badges(
     for b in raw_badges:
         if b["unlocked"] or b["title"] in saved_set:
             b["unlocked"] = True
-            if b["title"] not in saved_set:
-                saved_unlocked.append(b["title"])
-                saved_set.add(b["title"])
+
+    collector_title = "バッジコレクター（万能投資家）"
+    other_unlocked_count = sum(1 for b in raw_badges if b["unlocked"])
+    raw_badges.append(
+        {
+            "icon": "🎖️",
+            "title": collector_title,
+            "desc": "多彩な投資スタイルやリスク管理を幅広く実践して15個以上の称号を収集！",
+            "condition": "他のバッジ（称号）を合計15個以上獲得する",
+            "unlocked": (other_unlocked_count >= 15) or (collector_title in saved_set),
+        }
+    )
+
+    for b in raw_badges:
+        if b["unlocked"] and b["title"] not in saved_set:
+            saved_unlocked.append(b["title"])
+            saved_set.add(b["title"])
     data["unlocked_badges"] = saved_unlocked
     return raw_badges
 
