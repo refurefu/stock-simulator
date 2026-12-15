@@ -1,13 +1,15 @@
 """
 授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
-- Googleスプレッドシート（GAS）連携によるクラウド完全自動保存・自動復元対応（サーバー再起動でも消えない）
+- 共有URLアクセス時の「班未選択スタート画面」搭載（他の班への誤ログインを完全防止）
+- アドレスバーへの認証トークン非表示化（URLをコピーして共有してもログイン状態が漏れない安全設計）
+- Googleスプレッドシート（GAS）連携によるクラウド完全自動保存・自動復元対応
 - 東証の全上場企業（約4,000社）＆ 米国株（NYSE・NASDAQ）の実際の株価とチャートに自動連動
 - ドル円為替レート（USDJPY=X）自動取得による日本円換算売買対応
 - 企業名（名称）検索 ＆ 証券コード・ティッカー検索 ＆ 主要銘柄プリセットに対応
 - ワンクリック株数計算（100万円分・余力の半分・MAX・±10株）＆ お気に入り機能搭載
 - チャート上の平均取得単価（買値）ライン表示 ＆ 2〜4社の値動き比較チャート搭載
 - ポートフォリオ構成ドーナツ円グラフ ＆ 全30種類の投資スタイル・バッジ（称号）自動判定機能搭載
-- 班の作成時の数字4桁暗証番号設定 ＆ リロード時のログイン状態維持（ブックマーク対応）
+- 班の作成時の数字4桁暗証番号必須化 ＆ 専用ブックマークURL発行機能
 - クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・チーム名変更・暗証番号確認）搭載
 - 日本標準時（JST / UTC+9）完全対応版
 """
@@ -443,7 +445,7 @@ def sanitize_account_id(name: str) -> str:
 
 
 def make_auth_token(identifier: str, secret: str) -> str:
-    """ページ更新後もログイン状態を安全に維持するための検証トークンを生成する"""
+    """ブックマークアクセス時にログイン状態を安全に検証するトークンを生成する"""
     raw = f"classroom_stock_sim_auth_v1:{identifier}:{secret}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
 
@@ -456,8 +458,7 @@ def get_account_path(account_id: str) -> Path:
 def list_existing_accounts() -> list[str]:
     ensure_data_dir()
     files = sorted(DATA_DIR.glob("*.json"))
-    names = [f.stem for f in files if not f.stem.startswith("_")]
-    return names if names else ["1年A組_1班"]
+    return [f.stem for f in files if not f.stem.startswith("_")]
 
 
 def load_teacher_password() -> str:
@@ -1480,7 +1481,7 @@ def render_ranking_section(current_display_name: str = "") -> None:
         badge_holder_counts, total_teams_cnt, team_badge_counts = compute_all_teams_badge_stats()
 
     if rank_df.empty:
-        st.info("まだ班のデータがありません。")
+        st.info("まだ班のデータがありません。左のサイドバーまたは下のフォームから最初の班を作成してください。")
         return
 
     top_n = min(3, len(rank_df))
@@ -1555,6 +1556,9 @@ def main() -> None:
         st.session_state.unlocked_accounts = set()
     if "teacher_unlocked" not in st.session_state:
         st.session_state.teacher_unlocked = False
+    # 共有URLを開いた直後は「未選択（""）」からスタートし、勝手な班へのログインを防ぐ
+    if "current_account_id" not in st.session_state:
+        st.session_state.current_account_id = ""
 
     # 初回アクセス時にクラウド（Googleスプレッドシート）から全班データを自動復元
     cloud_url = get_cloud_sync_url()
@@ -1563,10 +1567,10 @@ def main() -> None:
             sync_all_from_cloud(force=True)
 
     accounts = list_existing_accounts()
-    if "current_account_id" not in st.session_state or st.session_state.current_account_id not in accounts:
-        st.session_state.current_account_id = accounts[0]
+    if st.session_state.current_account_id and st.session_state.current_account_id not in accounts:
+        st.session_state.current_account_id = ""
 
-    # URLクエリパラメータからページ更新前のログイン状態を復元
+    # URLクエリパラメータから明示的な班指定やブックマークトークンのみを復元
     try:
         qp_acc = str(st.query_params.get("acc", "")).strip()
         qp_token = str(st.query_params.get("token", "")).strip()
@@ -1587,6 +1591,11 @@ def main() -> None:
 
     usdjpy_rate = fetch_usdjpy_rate()
 
+    account_display_map: dict[str, str] = {}
+    for acc_id in accounts:
+        d_obj = load_account_data(acc_id)
+        account_display_map[acc_id] = str(d_obj.get("display_name", acc_id))
+
     # ==========================================================================
     # 左サイドバー：班アカウント管理・チーム検索・教員用メニュー
     # ==========================================================================
@@ -1594,7 +1603,6 @@ def main() -> None:
         st.markdown("## 📈 株式投資シミュレーター")
         st.caption(f"🕒 現在時刻 (JST): {now_jst().strftime('%Y/%m/%d %H:%M')} ｜ 💵 1ドル = {usdjpy_rate:.2f}円")
 
-        # クラウド自動保存ステータス表示
         if cloud_url:
             if st.session_state.get("last_cloud_error"):
                 st.warning("⚠️ クラウド同期で通信エラーが発生しました。下のボタンで再同期できます。")
@@ -1615,82 +1623,112 @@ def main() -> None:
         st.divider()
         st.markdown("### 👥 生徒・班アカウント")
 
-        team_filter_q = st.text_input(
-            "🔍 チーム名・クラス名で絞り込み",
-            placeholder="例: 1年A組、3班、佐藤",
-            key="sidebar_team_search",
-        ).strip().lower()
+        if not accounts:
+            st.info("まだ班が登録されていません。下の「➕ 新しい生徒・班を追加する」から最初の班を作成してください。")
+        else:
+            team_filter_q = st.text_input(
+                "🔍 チーム名・クラス名で絞り込み",
+                placeholder="例: 1年A組、3班、佐藤",
+                key="sidebar_team_search",
+            ).strip().lower()
 
-        account_display_map: dict[str, str] = {}
-        for acc_id in accounts:
-            d_obj = load_account_data(acc_id)
-            account_display_map[acc_id] = str(d_obj.get("display_name", acc_id))
+            filtered_accounts = [
+                acc_id
+                for acc_id in accounts
+                if not team_filter_q
+                or team_filter_q in acc_id.lower()
+                or team_filter_q in account_display_map[acc_id].lower()
+            ]
+            if not filtered_accounts:
+                st.caption("一致するチームが見つからないため全件表示しています。")
+                filtered_accounts = accounts
 
-        filtered_accounts = [
-            acc_id
-            for acc_id in accounts
-            if not team_filter_q
-            or team_filter_q in acc_id.lower()
-            or team_filter_q in account_display_map[acc_id].lower()
-        ]
-        if not filtered_accounts:
-            st.caption("一致するチームが見つからないため全件表示しています。")
-            filtered_accounts = accounts
+            select_options = [""] + filtered_accounts
+            cur_sel = st.session_state.current_account_id if st.session_state.current_account_id in select_options else ""
+            cur_idx = select_options.index(cur_sel)
 
-        if st.session_state.current_account_id not in filtered_accounts:
-            st.session_state.current_account_id = filtered_accounts[0]
+            selected_acc_id = st.selectbox(
+                "生徒・班を選択",
+                options=select_options,
+                index=cur_idx,
+                format_func=lambda x: "（班を選択してください）" if x == "" else f"{account_display_map.get(x, x)}",
+                key="sidebar_account_selector",
+            )
 
-        cur_idx = filtered_accounts.index(st.session_state.current_account_id)
-        selected_acc_id = st.selectbox(
-            "生徒・班を選択",
-            options=filtered_accounts,
-            index=cur_idx,
-            format_func=lambda x: f"{account_display_map.get(x, x)}",
-            key="sidebar_account_selector",
-        )
-
-        if selected_acc_id != st.session_state.current_account_id:
-            st.session_state.current_account_id = selected_acc_id
-            try:
-                st.query_params["acc"] = selected_acc_id
-                if "token" in st.query_params:
-                    del st.query_params["token"]
-            except Exception:
-                pass
-            st.rerun()
+            if selected_acc_id != st.session_state.current_account_id:
+                st.session_state.current_account_id = selected_acc_id
+                try:
+                    # アドレスバーにはtokenを載せない（URLコピー時の誤ログイン防止）
+                    if selected_acc_id:
+                        st.query_params["acc"] = selected_acc_id
+                    elif "acc" in st.query_params:
+                        del st.query_params["acc"]
+                    if "token" in st.query_params:
+                        del st.query_params["token"]
+                except Exception:
+                    pass
+                st.rerun()
 
         current_id = st.session_state.current_account_id
-        data = load_account_data(current_id)
-        saved_pin = str(data.get("pin", "")).strip()
-        is_unlocked = (not saved_pin) or (current_id in st.session_state.unlocked_accounts)
+        data = load_account_data(current_id) if current_id else None
+        saved_pin = str(data.get("pin", "")).strip() if data else ""
+        is_unlocked = bool(data) and ((not saved_pin) or (current_id in st.session_state.unlocked_accounts))
 
-        if not is_unlocked:
+        if data and not is_unlocked:
             st.warning("🔒 この班は4桁の暗証番号でロックされています。")
             pin_try = st.text_input("4桁の暗証番号を入力", type="password", max_chars=4, key=f"pin_input_{current_id}")
             if st.button("🔓 ロックを解除してログイン", type="primary", use_container_width=True):
                 if pin_try == saved_pin:
                     st.session_state.unlocked_accounts.add(current_id)
                     try:
+                        # アドレスバーにはaccのみを残し、tokenは載せない
                         st.query_params["acc"] = current_id
-                        st.query_params["token"] = make_auth_token(current_id, saved_pin)
+                        if "token" in st.query_params:
+                            del st.query_params["token"]
                     except Exception:
                         pass
                     st.toast(f"「{data['display_name']}」にログインしました！", icon="🔓")
                     st.rerun()
                 else:
                     st.error("暗証番号が正しくありません。")
-        else:
+        elif data and is_unlocked:
             if saved_pin:
                 st.success(f"🔓 ログイン中：{data['display_name']}")
-                st.caption("🔖 ブラウザ右上の「☆（ブックマーク）」に登録すると、次回から暗証番号なしで一発アクセスできます。")
-                if st.button("🔒 この班をロックする", use_container_width=True):
+                with st.expander("🔖 次回から暗証番号なしで開く（個人用リンク）"):
+                    st.caption("※このリンクは**自分のChromebookのブックマーク専用**です。他の班の生徒には教えないでください。")
+                    bm_token = make_auth_token(current_id, saved_pin)
+                    bm_query = f"?acc={urllib.parse.quote(current_id)}&token={bm_token}"
+                    st.code(bm_query, language="text")
+                    if st.button("現在のURLを個人ブックマーク用に切り替える", use_container_width=True):
+                        try:
+                            st.query_params["acc"] = current_id
+                            st.query_params["token"] = bm_token
+                        except Exception:
+                            pass
+                        st.info("アドレスバーが切り替わりました！ブラウザ右上の「☆」からブックマークしてください。")
+                if st.button("🔒 ログアウト（班選択に戻る）", use_container_width=True):
                     st.session_state.unlocked_accounts.discard(current_id)
+                    st.session_state.current_account_id = ""
                     try:
+                        if "acc" in st.query_params:
+                            del st.query_params["acc"]
                         if "token" in st.query_params:
                             del st.query_params["token"]
                     except Exception:
                         pass
                     st.rerun()
+            else:
+                st.warning("⚠️ この班には4桁の暗証番号が未設定です（他の人が誤って開くのを防ぐため設定をおすすめします）。")
+                new_set_pin = st.text_input("新しい4桁の暗証番号", max_chars=4, placeholder="例: 1234", key=f"set_missing_pin_{current_id}")
+                if st.button("4桁の暗証番号を設定する", key=f"btn_set_missing_pin_{current_id}", use_container_width=True):
+                    if re.fullmatch(r"\d{4}", new_set_pin.strip()):
+                        data["pin"] = new_set_pin.strip()
+                        save_account_data(current_id, data, sync_cloud=True)
+                        st.session_state.unlocked_accounts.add(current_id)
+                        st.success("4桁の暗証番号を設定しました！")
+                        st.rerun()
+                    else:
+                        st.error("数字4桁で入力してください。")
 
             with st.expander("✏️ チーム名（班名）を変更する"):
                 new_team_name = st.text_input(
@@ -1707,8 +1745,8 @@ def main() -> None:
                         st.session_state.current_account_id = updated_id
                         try:
                             st.query_params["acc"] = updated_id
-                            if saved_pin:
-                                st.query_params["token"] = make_auth_token(updated_id, saved_pin)
+                            if "token" in st.query_params:
+                                del st.query_params["token"]
                         except Exception:
                             pass
                         st.success(msg_ren)
@@ -1718,14 +1756,14 @@ def main() -> None:
 
         with st.expander("➕ 新しい生徒・班を追加する"):
             new_acc_name = st.text_input("クラス・班名", placeholder="例: 1年A組 2班", key="new_acc_name_input")
-            new_acc_pin = st.text_input("暗証番号（数字4桁・推奨）", max_chars=4, placeholder="例: 1234", key="new_acc_pin_input")
-            if st.button("新規作成して切り替え", use_container_width=True):
+            new_acc_pin = st.text_input("暗証番号（数字4桁・必須）", max_chars=4, placeholder="例: 1234", key="new_acc_pin_input")
+            if st.button("新規作成してログイン", use_container_width=True):
                 clean_new_name = new_acc_name.strip()
                 clean_pin = new_acc_pin.strip()
                 if not clean_new_name:
                     st.error("クラス・班名を入力してください。")
-                elif clean_pin and not re.fullmatch(r"\d{4}", clean_pin):
-                    st.error("暗証番号は数字4桁で入力してください（空欄も可）。")
+                elif not re.fullmatch(r"\d{4}", clean_pin):
+                    st.error("他の班への誤ログインを防ぐため、暗証番号は数字4桁で必ず入力してください。")
                 else:
                     new_id = sanitize_account_id(clean_new_name)
                     if new_id in list_existing_accounts():
@@ -1737,16 +1775,14 @@ def main() -> None:
                         st.session_state.unlocked_accounts.add(new_id)
                         try:
                             st.query_params["acc"] = new_id
-                            if clean_pin:
-                                st.query_params["token"] = make_auth_token(new_id, clean_pin)
-                            elif "token" in st.query_params:
+                            if "token" in st.query_params:
                                 del st.query_params["token"]
                         except Exception:
                             pass
                         st.success(f"「{clean_new_name}」を作成しました！")
                         st.rerun()
 
-        if is_unlocked:
+        if data and is_unlocked:
             with st.expander("📅 運用期間設定（3ヶ月）"):
                 s_date_val = date.fromisoformat(data.get("start_date", today_jst().isoformat()))
                 e_date_val = date.fromisoformat(data.get("end_date", (today_jst() + timedelta(days=DEFAULT_DAYS)).isoformat()))
@@ -1796,10 +1832,6 @@ def main() -> None:
                     if len(set_tpw.strip()) >= 4:
                         save_teacher_password(set_tpw.strip())
                         st.session_state.teacher_unlocked = True
-                        try:
-                            st.query_params["t_token"] = make_auth_token("teacher_admin", set_tpw.strip())
-                        except Exception:
-                            pass
                         st.success("教員パスワードを設定しました！")
                         st.rerun()
                     else:
@@ -1809,10 +1841,6 @@ def main() -> None:
                 if st.button("教員メニューを開く", use_container_width=True):
                     if in_tpw.strip() == teacher_pw:
                         st.session_state.teacher_unlocked = True
-                        try:
-                            st.query_params["t_token"] = make_auth_token("teacher_admin", teacher_pw)
-                        except Exception:
-                            pass
                         st.rerun()
                     else:
                         st.error("パスワードが違います。")
@@ -1827,7 +1855,8 @@ def main() -> None:
                         pass
                     st.rerun()
 
-                # ☁️ クラウド自動保存（Googleスプレッドシート）設定
+                st.info("📢 **生徒へ共有するURLについて**：必ず `?acc=...` や `?token=...` が付いていない**トップページのURL**（`https://〇〇.streamlit.app/`）をGoogle Classroom等で共有してください。")
+
                 st.markdown("**☁️ クラウド自動保存（永久保存）設定**")
                 if cloud_url:
                     st.caption("✅ Googleスプレッドシートと連携中です。サーバーが再起動しても全班のデータが自動復元されます。")
@@ -1839,7 +1868,7 @@ def main() -> None:
                         save_teacher_password(teacher_pw)
                         st.success(f"{pushed_cnt}班のデータをクラウドへ保存しました！")
                 else:
-                    st.caption("Streamlit CloudのSecretsに `CLOUD_SYNC_URL` を設定すると、再起動後もデータが消えなくなります（手順は右側のガイドを参照）。")
+                    st.caption("Streamlit CloudのSecretsに `CLOUD_SYNC_URL` を設定すると、再起動後もデータが消えなくなります。")
                     input_gas_url = st.text_input(
                         "GAS WebアプリURL（お試し接続用）",
                         placeholder="https://script.google.com/macros/s/.../exec",
@@ -1857,7 +1886,6 @@ def main() -> None:
                             st.error("正しいGoogle Apps ScriptのURLを入力してください。")
 
                 st.divider()
-                # 全班一括ZIPバックアップ・復元
                 st.markdown("**📦 全班データ一括バックアップ**")
                 zip_data, zip_cnt = build_all_accounts_zip()
                 st.download_button(
@@ -1876,81 +1904,190 @@ def main() -> None:
                     except Exception as e:
                         st.error(f"ZIP復元エラー: {e}")
 
-                st.divider()
-                # 教員によるチーム名変更
-                st.markdown("**✏️ 各班のチーム名（班名）変更**")
                 all_accs_teacher = list_existing_accounts()
-                target_rename_id = st.selectbox(
-                    "名前を変更する班",
-                    options=all_accs_teacher,
-                    format_func=lambda x: f"{account_display_map.get(x, x)}",
-                    key="teacher_rename_select",
-                )
-                teacher_new_name = st.text_input(
-                    "新しいチーム名",
-                    value=account_display_map.get(target_rename_id, target_rename_id),
-                    key="teacher_rename_input",
-                )
-                if st.button("チーム名を変更する", key="teacher_rename_btn", use_container_width=True):
-                    ok_t, new_t_id, msg_t = rename_account(target_rename_id, teacher_new_name)
-                    if ok_t:
-                        if st.session_state.current_account_id == target_rename_id:
-                            st.session_state.current_account_id = new_t_id
-                        st.success(msg_t)
-                        st.rerun()
-                    else:
-                        st.error(msg_t)
+                if all_accs_teacher:
+                    st.divider()
+                    st.markdown("**✏️ 各班のチーム名（班名）変更**")
+                    target_rename_id = st.selectbox(
+                        "名前を変更する班",
+                        options=all_accs_teacher,
+                        format_func=lambda x: f"{account_display_map.get(x, x)}",
+                        key="teacher_rename_select",
+                    )
+                    teacher_new_name = st.text_input(
+                        "新しいチーム名",
+                        value=account_display_map.get(target_rename_id, target_rename_id),
+                        key="teacher_rename_input",
+                    )
+                    if st.button("チーム名を変更する", key="teacher_rename_btn", use_container_width=True):
+                        ok_t, new_t_id, msg_t = rename_account(target_rename_id, teacher_new_name)
+                        if ok_t:
+                            if st.session_state.current_account_id == target_rename_id:
+                                st.session_state.current_account_id = new_t_id
+                            st.success(msg_t)
+                            st.rerun()
+                        else:
+                            st.error(msg_t)
 
-                st.divider()
-                # 各班の暗証番号確認・再設定・削除
-                st.markdown("**🔑 各班の暗証番号確認・管理**")
-                target_manage_id = st.selectbox(
-                    "管理対象の班",
-                    options=all_accs_teacher,
-                    format_func=lambda x: f"{account_display_map.get(x, x)}",
-                    key="teacher_manage_select",
-                )
-                m_data = load_account_data(target_manage_id)
-                st.caption(f"現在の暗証番号: **{m_data.get('pin') or '未設定'}**")
-                reset_pin_val = st.text_input("新しい暗証番号（4桁・空欄で解除）", max_chars=4, key="teacher_reset_pin")
-                if st.button("暗証番号を更新", key="teacher_update_pin_btn", use_container_width=True):
-                    rp = reset_pin_val.strip()
-                    if rp and not re.fullmatch(r"\d{4}", rp):
-                        st.error("数字4桁で入力してください。")
-                    else:
-                        m_data["pin"] = rp
-                        save_account_data(target_manage_id, m_data, sync_cloud=True)
-                        st.success("暗証番号を更新しました。")
-                        st.rerun()
+                    st.divider()
+                    st.markdown("**🔑 各班の暗証番号確認・管理**")
+                    target_manage_id = st.selectbox(
+                        "管理対象の班",
+                        options=all_accs_teacher,
+                        format_func=lambda x: f"{account_display_map.get(x, x)}",
+                        key="teacher_manage_select",
+                    )
+                    m_data = load_account_data(target_manage_id)
+                    st.caption(f"現在の暗証番号: **{m_data.get('pin') or '未設定'}**")
+                    reset_pin_val = st.text_input("新しい暗証番号（4桁）", max_chars=4, key="teacher_reset_pin")
+                    if st.button("暗証番号を更新", key="teacher_update_pin_btn", use_container_width=True):
+                        rp = reset_pin_val.strip()
+                        if rp and not re.fullmatch(r"\d{4}", rp):
+                            st.error("数字4桁で入力してください。")
+                        else:
+                            m_data["pin"] = rp
+                            save_account_data(target_manage_id, m_data, sync_cloud=True)
+                            st.success("暗証番号を更新しました。")
+                            st.rerun()
 
-                if len(all_accs_teacher) > 1:
                     if st.button("🗑️ この班のデータを削除", key="teacher_delete_acc_btn", use_container_width=True):
                         delete_account_data(target_manage_id)
                         if st.session_state.current_account_id == target_manage_id:
-                            st.session_state.current_account_id = list_existing_accounts()[0]
+                            st.session_state.current_account_id = ""
                         st.warning("削除しました。")
                         st.rerun()
+
+    # ==========================================================================
+    # 未選択時（スタート画面）：自分の班を選択してログイン、または新規作成
+    # ==========================================================================
+    if not data:
+        st.title("📈 授業用 株式投資シミュレーター")
+        st.markdown("はじめに、**自分の班を選択して暗証番号でログイン**するか、**新しく自分の班を作成**してください。")
+
+        welcome_c1, welcome_c2 = st.columns(2, gap="large")
+        with welcome_c1:
+            with st.container(border=True):
+                st.subheader("🔓 1. 登録済みの班でログイン")
+                if not accounts:
+                    st.info("まだ登録されている班がありません。右側の「2. 新しく班を作成する」から作成してください。")
+                else:
+                    login_acc_id = st.selectbox(
+                        "自分のクラス・班を選択",
+                        options=accounts,
+                        format_func=lambda x: f"{account_display_map.get(x, x)}",
+                        key="welcome_login_select",
+                    )
+                    login_acc_data = load_account_data(login_acc_id)
+                    login_acc_pin = str(login_acc_data.get("pin", "")).strip()
+
+                    if login_acc_pin:
+                        welcome_pin = st.text_input(
+                            "4桁の暗証番号を入力",
+                            type="password",
+                            max_chars=4,
+                            key="welcome_login_pin",
+                        )
+                        if st.button("ログインする", type="primary", use_container_width=True, key="welcome_login_btn"):
+                            if welcome_pin == login_acc_pin:
+                                st.session_state.current_account_id = login_acc_id
+                                st.session_state.unlocked_accounts.add(login_acc_id)
+                                try:
+                                    st.query_params["acc"] = login_acc_id
+                                    if "token" in st.query_params:
+                                        del st.query_params["token"]
+                                except Exception:
+                                    pass
+                                st.rerun()
+                            else:
+                                st.error("暗証番号が正しくありません。")
+                    else:
+                        st.caption("※この班は暗証番号が未設定です。ログイン後に設定してください。")
+                        if st.button("この班を開く", type="primary", use_container_width=True, key="welcome_open_nopin_btn"):
+                            st.session_state.current_account_id = login_acc_id
+                            try:
+                                st.query_params["acc"] = login_acc_id
+                                if "token" in st.query_params:
+                                    del st.query_params["token"]
+                            except Exception:
+                                pass
+                            st.rerun()
+
+        with welcome_c2:
+            with st.container(border=True):
+                st.subheader("➕ 2. 新しく班を作成する（初回のみ）")
+                w_new_name = st.text_input(
+                    "クラス・班名",
+                    placeholder="例: 1年A組 1班",
+                    key="welcome_create_name",
+                )
+                w_new_pin = st.text_input(
+                    "暗証番号（数字4桁・必須）",
+                    max_chars=4,
+                    placeholder="例: 1234",
+                    key="welcome_create_pin",
+                )
+                if st.button("新規作成してスタート", type="primary", use_container_width=True, key="welcome_create_btn"):
+                    c_name = w_new_name.strip()
+                    c_pin = w_new_pin.strip()
+                    if not c_name:
+                        st.error("クラス・班名を入力してください。")
+                    elif not re.fullmatch(r"\d{4}", c_pin):
+                        st.error("暗証番号は数字4桁で入力してください。")
+                    else:
+                        n_id = sanitize_account_id(c_name)
+                        if n_id in list_existing_accounts():
+                            st.error("同じ名前の班がすでに存在します。左側のログインから選んでください。")
+                        else:
+                            n_data = create_default_account_data(c_name, pin=c_pin)
+                            save_account_data(n_id, n_data, sync_cloud=True)
+                            st.session_state.current_account_id = n_id
+                            st.session_state.unlocked_accounts.add(n_id)
+                            try:
+                                st.query_params["acc"] = n_id
+                                if "token" in st.query_params:
+                                    del st.query_params["token"]
+                            except Exception:
+                                pass
+                            st.rerun()
+
+        st.divider()
+        render_ranking_section(current_display_name="")
+        return
 
     # ==========================================================================
     # ロック未解除時の保護画面（ランキングのみ閲覧可能）
     # ==========================================================================
     if not is_unlocked:
         st.title(f"🔒 {data['display_name']}（ロック中）")
-        st.info("この班の資産や取引履歴は4桁の暗証番号で保護されています。左のサイドバー、または下の入力欄から暗証番号を入力してログインしてください。")
+        st.info("この班の資産や取引履歴は4桁の暗証番号で保護されています。暗証番号を入力してログインするか、別の班に切り替えてください。")
         lock_c1, lock_c2 = st.columns([1.2, 2.0])
         with lock_c1:
             main_pin_try = st.text_input("4桁の暗証番号", type="password", max_chars=4, key=f"main_pin_{current_id}")
-            if st.button("🔓 ロック解除", type="primary", key=f"main_unlock_btn_{current_id}"):
-                if main_pin_try == saved_pin:
-                    st.session_state.unlocked_accounts.add(current_id)
+            b_l1, b_l2 = st.columns(2)
+            with b_l1:
+                if st.button("🔓 ロック解除", type="primary", use_container_width=True, key=f"main_unlock_btn_{current_id}"):
+                    if main_pin_try == saved_pin:
+                        st.session_state.unlocked_accounts.add(current_id)
+                        try:
+                            st.query_params["acc"] = current_id
+                            if "token" in st.query_params:
+                                del st.query_params["token"]
+                        except Exception:
+                            pass
+                        st.rerun()
+                    else:
+                        st.error("暗証番号が違います。")
+            with b_l2:
+                if st.button("← 班選択に戻る", use_container_width=True, key=f"main_back_select_{current_id}"):
+                    st.session_state.current_account_id = ""
                     try:
-                        st.query_params["acc"] = current_id
-                        st.query_params["token"] = make_auth_token(current_id, saved_pin)
+                        if "acc" in st.query_params:
+                            del st.query_params["acc"]
+                        if "token" in st.query_params:
+                            del st.query_params["token"]
                     except Exception:
                         pass
                     st.rerun()
-                else:
-                    st.error("暗証番号が違います。")
         st.divider()
         render_ranking_section(current_display_name=data["display_name"])
         return
