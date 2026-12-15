@@ -10,7 +10,7 @@
 - チャート上の平均取得単価（買値）ライン表示 ＆ 2〜4社の値動き比較チャート搭載
 - ポートフォリオ構成ドーナツ円グラフ ＆ 全30種類の投資スタイル・バッジ（称号）自動判定機能搭載
 - 班の作成時の数字4桁暗証番号必須化 ＆ 専用ブックマークURL発行機能
-- クラス内ランキング ＆ 教員用管理メニュー（一括ZIPバックアップ・復元・チーム名変更・暗証番号確認）搭載
+- クラス内ランキング ＆ 教員用管理メニュー（運用期間の一括・個別設定、アカウント削除、一括ZIPバックアップ・復元、チーム名変更、暗証番号確認）搭載
 - 日本標準時（JST / UTC+9）完全対応版
 """
 import hashlib
@@ -391,10 +391,10 @@ def sync_all_from_cloud(force: bool = False) -> bool:
     if isinstance(records, dict):
         for raw_id, acc_obj in records.items():
             if raw_id == "_teacher_config" and isinstance(acc_obj, dict):
-                pw = str(acc_obj.get("password", "")).strip()
-                if pw:
-                    with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
-                        json.dump({"password": pw}, f, ensure_ascii=False, indent=2)
+                existing_tcfg = load_teacher_config()
+                merged_tcfg = {**existing_tcfg, **acc_obj}
+                with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
+                    json.dump(merged_tcfg, f, ensure_ascii=False, indent=2)
                 continue
 
             if isinstance(acc_obj, dict) and "cash" in acc_obj and "portfolio" in acc_obj:
@@ -461,25 +461,25 @@ def list_existing_accounts() -> list[str]:
     return [f.stem for f in files if not f.stem.startswith("_")]
 
 
-def load_teacher_password() -> str:
-    """教員用管理メニューのパスワードを取得する（未設定時は空文字）"""
+def load_teacher_config() -> dict:
+    """教員用設定（パスワード・デフォルト運用期間など）を読み込む"""
     ensure_data_dir()
     if TEACHER_CONFIG_PATH.exists():
         try:
             with open(TEACHER_CONFIG_PATH, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            return str(cfg.get("password", "")).strip()
+            if isinstance(cfg, dict):
+                return cfg
         except Exception:
             pass
-    return ""
+    return {}
 
 
-def save_teacher_password(password: str) -> None:
-    """教員用管理メニューのパスワードをローカルおよびクラウドに保存する"""
+def save_teacher_config(cfg: dict) -> None:
+    """教員用設定をローカルおよびクラウドに保存する"""
     ensure_data_dir()
-    clean_pw = password.strip()
     with open(TEACHER_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump({"password": clean_pw}, f, ensure_ascii=False, indent=2)
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
     if get_cloud_sync_url():
         _post_to_cloud_api(
             {
@@ -487,10 +487,22 @@ def save_teacher_password(password: str) -> None:
                 "account_id": "_teacher_config",
                 "display_name": "教員設定",
                 "updated_at": now_jst().strftime("%Y-%m-%d %H:%M:%S"),
-                "data": {"password": clean_pw},
+                "data": cfg,
             },
             timeout=6.0,
         )
+
+
+def load_teacher_password() -> str:
+    """教員用管理メニューのパスワードを取得する（未設定時は空文字）"""
+    return str(load_teacher_config().get("password", "")).strip()
+
+
+def save_teacher_password(password: str) -> None:
+    """教員用管理メニューのパスワードをローカルおよびクラウドに保存する"""
+    cfg = load_teacher_config()
+    cfg["password"] = password.strip()
+    save_teacher_config(cfg)
 
 
 def build_all_accounts_zip() -> tuple[bytes, int]:
@@ -529,8 +541,9 @@ def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
 
 def create_default_account_data(display_name: str, pin: str = "") -> dict:
     today_d = today_jst()
-    today_str = today_d.isoformat()
-    end_str = (today_d + timedelta(days=DEFAULT_DAYS)).isoformat()
+    t_cfg = load_teacher_config()
+    today_str = str(t_cfg.get("default_start_date") or today_d.isoformat())
+    end_str = str(t_cfg.get("default_end_date") or (today_d + timedelta(days=DEFAULT_DAYS)).isoformat())
     return {
         "display_name": display_name,
         "pin": pin,
@@ -543,7 +556,7 @@ def create_default_account_data(display_name: str, pin: str = "") -> dict:
         "portfolio": {},
         "transactions": [],
         "history": [
-            {"date": today_str, "total_asset": INITIAL_CASH, "cash": INITIAL_CASH, "stock_value": 0}
+            {"date": today_d.isoformat(), "total_asset": INITIAL_CASH, "cash": INITIAL_CASH, "stock_value": 0}
         ],
     }
 
@@ -1783,21 +1796,6 @@ def main() -> None:
                         st.rerun()
 
         if data and is_unlocked:
-            with st.expander("📅 運用期間設定（3ヶ月）"):
-                s_date_val = date.fromisoformat(data.get("start_date", today_jst().isoformat()))
-                e_date_val = date.fromisoformat(data.get("end_date", (today_jst() + timedelta(days=DEFAULT_DAYS)).isoformat()))
-                new_s_date = st.date_input("開始日", value=s_date_val, key=f"start_d_{current_id}")
-                new_e_date = st.date_input("終了日", value=e_date_val, key=f"end_d_{current_id}")
-                if st.button("期間を保存", key=f"save_period_{current_id}", use_container_width=True):
-                    if new_e_date < new_s_date:
-                        st.error("終了日は開始日以降にしてください。")
-                    else:
-                        data["start_date"] = new_s_date.isoformat()
-                        data["end_date"] = new_e_date.isoformat()
-                        save_account_data(current_id, data, sync_cloud=True)
-                        st.success("運用期間を更新しました。")
-                        st.rerun()
-
             with st.expander("💾 手動バックアップ・復元 (JSON)"):
                 st.caption("万が一のための手元バックアップです。保存したJSONからいつでも復元できます。")
                 json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
@@ -1857,6 +1855,68 @@ def main() -> None:
 
                 st.info("📢 **生徒へ共有するURLについて**：必ず `?acc=...` や `?token=...` が付いていない**トップページのURL**（`https://〇〇.streamlit.app/`）をGoogle Classroom等で共有してください。")
 
+                st.divider()
+                st.markdown("**📅 運用期間設定（3ヶ月・教員専用）**")
+                st.caption("生徒側からは期間を変更できません。全班一括設定（今後の新規班にも自動適用）または個別の班ごとに期間を設定できます。")
+
+                t_cfg = load_teacher_config()
+                all_accs_period = list_existing_accounts()
+
+                default_s_str = str(t_cfg.get("default_start_date") or today_jst().isoformat())
+                default_e_str = str(t_cfg.get("default_end_date") or (today_jst() + timedelta(days=DEFAULT_DAYS)).isoformat())
+                if all_accs_period and not t_cfg.get("default_start_date"):
+                    first_acc_d = load_account_data(all_accs_period[0])
+                    default_s_str = str(first_acc_d.get("start_date", default_s_str))
+                    default_e_str = str(first_acc_d.get("end_date", default_e_str))
+
+                t_start_date = st.date_input(
+                    "開始日",
+                    value=date.fromisoformat(default_s_str),
+                    key="teacher_period_start_date",
+                )
+                t_end_date = st.date_input(
+                    "終了日",
+                    value=date.fromisoformat(default_e_str),
+                    key="teacher_period_end_date",
+                )
+
+                if st.button("📅 全班（＆今後の新規班）に運用期間を一括適用", use_container_width=True, key="teacher_apply_period_all"):
+                    if t_end_date < t_start_date:
+                        st.error("終了日は開始日以降にしてください。")
+                    else:
+                        updated_cfg = load_teacher_config()
+                        updated_cfg["default_start_date"] = t_start_date.isoformat()
+                        updated_cfg["default_end_date"] = t_end_date.isoformat()
+                        save_teacher_config(updated_cfg)
+
+                        for a_id in all_accs_period:
+                            a_data = load_account_data(a_id)
+                            a_data["start_date"] = t_start_date.isoformat()
+                            a_data["end_date"] = t_end_date.isoformat()
+                            save_account_data(a_id, a_data, sync_cloud=True)
+
+                        st.success(f"全 {len(all_accs_period)} 班および今後の新規班に運用期間（{t_start_date.isoformat()} ～ {t_end_date.isoformat()}）を適用しました！")
+                        st.rerun()
+
+                if all_accs_period:
+                    target_period_id = st.selectbox(
+                        "個別に期間を変更する班",
+                        options=all_accs_period,
+                        format_func=lambda x: f"{account_display_map.get(x, x)}",
+                        key="teacher_period_single_select",
+                    )
+                    if st.button("選択した班のみに適用", use_container_width=True, key="teacher_apply_period_single"):
+                        if t_end_date < t_start_date:
+                            st.error("終了日は開始日以降にしてください。")
+                        else:
+                            s_acc_data = load_account_data(target_period_id)
+                            s_acc_data["start_date"] = t_start_date.isoformat()
+                            s_acc_data["end_date"] = t_end_date.isoformat()
+                            save_account_data(target_period_id, s_acc_data, sync_cloud=True)
+                            st.success(f"「{s_acc_data['display_name']}」の運用期間を更新しました。")
+                            st.rerun()
+
+                st.divider()
                 st.markdown("**☁️ クラウド自動保存（永久保存）設定**")
                 if cloud_url:
                     st.caption("✅ Googleスプレッドシートと連携中です。サーバーが再起動しても全班のデータが自動復元されます。")
@@ -1865,7 +1925,7 @@ def main() -> None:
                         for a_id in list_existing_accounts():
                             if push_account_to_cloud(a_id, load_account_data(a_id)):
                                 pushed_cnt += 1
-                        save_teacher_password(teacher_pw)
+                        save_teacher_config(load_teacher_config())
                         st.success(f"{pushed_cnt}班のデータをクラウドへ保存しました！")
                 else:
                     st.caption("Streamlit CloudのSecretsに `CLOUD_SYNC_URL` を設定すると、再起動後もデータが消えなくなります。")
@@ -1932,7 +1992,7 @@ def main() -> None:
                     st.divider()
                     st.markdown("**🔑 各班の暗証番号確認・管理**")
                     target_manage_id = st.selectbox(
-                        "管理対象の班",
+                        "暗証番号を確認・変更する班",
                         options=all_accs_teacher,
                         format_func=lambda x: f"{account_display_map.get(x, x)}",
                         key="teacher_manage_select",
@@ -1950,11 +2010,39 @@ def main() -> None:
                             st.success("暗証番号を更新しました。")
                             st.rerun()
 
-                    if st.button("🗑️ この班のデータを削除", key="teacher_delete_acc_btn", use_container_width=True):
-                        delete_account_data(target_manage_id)
-                        if st.session_state.current_account_id == target_manage_id:
+                    st.divider()
+                    st.markdown("**🗑️ アカウント（班）の削除**")
+                    st.caption("不要になった班やテスト作成アカウントを完全に削除します（クラウドからも削除されます）。")
+                    target_delete_id = st.selectbox(
+                        "削除するアカウント（班）を選択",
+                        options=all_accs_teacher,
+                        format_func=lambda x: f"{account_display_map.get(x, x)}",
+                        key="teacher_delete_select",
+                    )
+                    confirm_del = st.checkbox(
+                        f"「{account_display_map.get(target_delete_id, target_delete_id)}」を完全に削除する",
+                        key="teacher_delete_confirm_chk",
+                    )
+                    if st.button(
+                        "🗑️ 選択したアカウントを削除する",
+                        key="teacher_delete_acc_btn",
+                        type="primary",
+                        disabled=not confirm_del,
+                        use_container_width=True,
+                    ):
+                        deleted_label = account_display_map.get(target_delete_id, target_delete_id)
+                        delete_account_data(target_delete_id)
+                        st.session_state.unlocked_accounts.discard(target_delete_id)
+                        if st.session_state.current_account_id == target_delete_id:
                             st.session_state.current_account_id = ""
-                        st.warning("削除しました。")
+                            try:
+                                if "acc" in st.query_params:
+                                    del st.query_params["acc"]
+                                if "token" in st.query_params:
+                                    del st.query_params["token"]
+                            except Exception:
+                                pass
+                        st.toast(f"アカウント「{deleted_label}」を削除しました。", icon="🗑️")
                         st.rerun()
 
     # ==========================================================================
@@ -2154,11 +2242,11 @@ def main() -> None:
     m5.metric(
         "残り運用期間",
         "期間終了" if is_expired else f"残り {remaining_days} 日",
-        f"〜 {end_date_str.replace('-', '/')}",
+        f"{start_date_str.replace('-', '/')} 〜 {end_date_str.replace('-', '/')}",
     )
 
     if is_expired:
-        st.warning("⏰ シミュレーション期間（3ヶ月）が終了しました。新規の売買はロックされています。「📝 取引履歴・提出用CSV」タブからCSVをダウンロードして先生に提出しましょう。")
+        st.warning("⏰ シミュレーション運用期間が終了しました。新規の売買はロックされています。「📝 取引履歴・提出用CSV」タブからCSVをダウンロードして先生に提出しましょう。")
 
     # --------------------------------------------------------------------------
     # メイン5タブ
