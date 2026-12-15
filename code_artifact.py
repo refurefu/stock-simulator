@@ -1,5 +1,6 @@
 """
 授業用 株式投資シミュレーター（現実株価連動版 / Streamlit + yfinance）
+- 注文パネル＆比較チャートの部分再実行（@st.fragment）＆集計キャッシュによる高速レスポンス対応
 - 共有URLアクセス時の「班未選択スタート画面」搭載（他の班への誤ログインを完全防止）
 - アドレスバーへの認証トークン非表示化（URLをコピーして共有してもログイン状態が漏れない安全設計）
 - Googleスプレッドシート（GAS）連携によるクラウド完全自動保存・自動復元対応
@@ -27,6 +28,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
+
+# Streamlit 1.33+ の部分再実行（fragment）対応（古い環境では通常関数にフォールバック）
+fragment_decorator = getattr(st, "fragment", lambda f: f)
 
 # ==============================================================================
 # ページ設定・定数
@@ -374,6 +378,15 @@ def _post_to_cloud_api(payload: dict, timeout: float = 8.0) -> dict | None:
     return None
 
 
+def invalidate_team_stats_caches() -> None:
+    """全班集計・ランキングのキャッシュを無効化する"""
+    try:
+        compute_all_teams_badge_stats.clear()
+        compute_class_ranking.clear()
+    except Exception:
+        pass
+
+
 def sync_all_from_cloud(force: bool = False) -> bool:
     """クラウド（Googleスプレッドシート）から全班データ・教員設定を取得してローカルへ復元する"""
     url = get_cloud_sync_url()
@@ -407,6 +420,7 @@ def sync_all_from_cloud(force: bool = False) -> bool:
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(acc_obj, f, ensure_ascii=False, indent=2)
 
+    invalidate_team_stats_caches()
     st.session_state.cloud_synced_once = True
     st.session_state.last_cloud_error = ""
     return True
@@ -536,6 +550,7 @@ def restore_all_accounts_from_zip(zip_bytes: bytes) -> int:
                 acc_id = sanitize_account_id(base_stem)
                 save_account_data(acc_id, parsed, sync_cloud=True)
                 restored_count += 1
+    invalidate_team_stats_caches()
     return restored_count
 
 
@@ -584,6 +599,7 @@ def save_account_data(account_id: str, data: dict, sync_cloud: bool = True) -> N
     path = get_account_path(account_id)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    invalidate_team_stats_caches()
     if sync_cloud:
         push_account_to_cloud(account_id, data)
 
@@ -592,6 +608,7 @@ def delete_account_data(account_id: str) -> None:
     path = get_account_path(account_id)
     if path.exists():
         path.unlink()
+    invalidate_team_stats_caches()
     delete_account_from_cloud(account_id)
 
 
@@ -1357,8 +1374,9 @@ def sync_account_badges(
     return all_badges, newly_unlocked
 
 
+@st.cache_data(ttl=60, show_spinner=False)
 def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]]:
-    """全班の各種バッジ保有班数・総班数・各班の獲得バッジ数を集計して返す"""
+    """全班の各種バッジ保有班数・総班数・各班の獲得バッジ数を集計して返す（60秒キャッシュ）"""
     account_ids = list_existing_accounts()
     accounts_data: list[tuple[str, dict]] = []
     all_codes: set[str] = set()
@@ -1390,7 +1408,9 @@ def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]
         tot_asset = cash_val + stock_val
         badges, newly = sync_account_badges(acc_data, held_c, tot_asset, init_val, latest_prices)
         if newly:
-            save_account_data(acc_id, acc_data, sync_cloud=False)
+            path = get_account_path(acc_id)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(acc_data, f, ensure_ascii=False, indent=2)
 
         unlocked_cnt = 0
         for b in badges:
@@ -1407,8 +1427,9 @@ def compute_all_teams_badge_stats() -> tuple[dict[str, int], int, dict[str, int]
     return badge_holder_counts, len(accounts_data), team_badge_counts
 
 
+@st.cache_data(ttl=60, show_spinner=False)
 def compute_class_ranking() -> pd.DataFrame:
-    """全班の最新株価に基づく総資産・損益率を計算し、順位付きDataFrameを返す"""
+    """全班の最新株価に基づく総資産・損益率を計算し、順位付きDataFrameを返す（60秒キャッシュ）"""
     account_ids = list_existing_accounts()
     accounts_data: list[dict] = []
     all_codes: set[str] = set()
@@ -1512,12 +1533,12 @@ def render_ranking_section(current_display_name: str = "") -> None:
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
             fetch_usdjpy_rate.clear()
+            invalidate_team_stats_caches()
             st.toast("最新株価・クラウドデータでランキングを再集計しました！", icon="🏆")
             st.rerun()
 
-    with st.spinner("全班の最新資産を集計中..."):
-        rank_df = compute_class_ranking()
-        badge_holder_counts, total_teams_cnt, team_badge_counts = compute_all_teams_badge_stats()
+    rank_df = compute_class_ranking()
+    badge_holder_counts, total_teams_cnt, team_badge_counts = compute_all_teams_badge_stats()
 
     if rank_df.empty:
         st.info("まだ班のデータがありません。左のサイドバーまたは下のフォームから最初の班を作成してください。")
@@ -1588,6 +1609,425 @@ def render_ranking_section(current_display_name: str = "") -> None:
 
 
 # ==============================================================================
+# 高速部分再実行（@st.fragment）コンポーネント
+# ==============================================================================
+@fragment_decorator
+def render_order_panel(
+    stock_res: dict,
+    cash: float,
+    portfolio: dict,
+    usdjpy_rate: float,
+    is_expired: bool,
+    data: dict,
+    account_id: str,
+) -> None:
+    """売買注文パネル（＋10株・MAX・株数入力などはここだけ部分再実行して爆速化）"""
+    st.subheader("2. 売買注文を出す")
+    if not stock_res.get("ok"):
+        st.info("有効な銘柄を選択すると注文パネルが表示されます。")
+        return
+
+    code_str = stock_res["code"]
+    disp_name = stock_res["name"]
+    res_is_us = stock_res.get("is_us", False)
+    raw_usd_price = float(stock_res["price"])
+    unit_price_jpy = (raw_usd_price * usdjpy_rate) if res_is_us else raw_usd_price
+    owned_shares = int(portfolio.get(code_str, {}).get("shares", 0))
+
+    if res_is_us:
+        st.info(
+            f"**対象銘柄**: {disp_name}（{code_str} / 米国株）\n\n"
+            f"**1株あたり円換算**: ¥{unit_price_jpy:,.1f}（${raw_usd_price:,.2f} × {usdjpy_rate:.2f}円）\n\n"
+            f"**現在保有株数**: {owned_shares:,} 株"
+        )
+    else:
+        st.info(f"**対象銘柄**: {disp_name}（{code_str}）\n\n**現在保有株数**: {owned_shares:,} 株")
+
+    side = st.radio(
+        "売買区分",
+        options=["買い注文（BUY）", "売り注文（SELL）"],
+        horizontal=True,
+        key=f"order_side_{code_str}",
+    )
+    is_buy = side.startswith("買い")
+
+    if is_buy:
+        max_shares = int(cash // unit_price_jpy) if unit_price_jpy > 0 else 0
+        st.caption(f"買付可能上限: **{max_shares:,} 株**（買付余力: ¥{round(cash):,}）")
+    else:
+        max_shares = owned_shares
+        st.caption(f"売却可能上限: **{max_shares:,} 株**")
+
+    shares_key = f"order_shares_{code_str}_{'buy' if is_buy else 'sell'}"
+    default_shares = (
+        min(10, max(1, max_shares))
+        if (res_is_us and max_shares > 0)
+        else (min(100, max(1, max_shares)) if max_shares > 0 else 1)
+    )
+    if shares_key not in st.session_state:
+        st.session_state[shares_key] = default_shares
+    else:
+        st.session_state[shares_key] = max(1, min(max(1, max_shares), int(st.session_state[shares_key])))
+
+    def _set_shares_preset(target_val: int) -> None:
+        st.session_state[shares_key] = max(1, min(max(1, max_shares), target_val))
+
+    def _adjust_shares_delta(delta: int) -> None:
+        cur_val = int(st.session_state.get(shares_key, default_shares))
+        st.session_state[shares_key] = max(1, min(max(1, max_shares), cur_val + delta))
+
+    if is_buy:
+        b_c1, b_c2, b_c3 = st.columns(3)
+        shares_1m = int(1_000_000 // unit_price_jpy) if unit_price_jpy > 0 else 0
+        shares_half = int((cash * 0.5) // unit_price_jpy) if unit_price_jpy > 0 else 0
+        with b_c1:
+            st.button(
+                "💵 100万円分",
+                key=f"btn_1m_{code_str}",
+                disabled=is_expired or max_shares <= 0 or shares_1m <= 0,
+                use_container_width=True,
+                on_click=_set_shares_preset,
+                args=(shares_1m,),
+                help=f"約100万円分（{min(max_shares, shares_1m):,}株）をセット",
+            )
+        with b_c2:
+            st.button(
+                "🌗 余力の半分",
+                key=f"btn_half_{code_str}",
+                disabled=is_expired or max_shares <= 0 or shares_half <= 0,
+                use_container_width=True,
+                on_click=_set_shares_preset,
+                args=(shares_half,),
+                help=f"買付余力の50%（{shares_half:,}株）をセット",
+            )
+        with b_c3:
+            st.button(
+                "🔥 MAX（全額）",
+                key=f"btn_max_{code_str}",
+                disabled=is_expired or max_shares <= 0,
+                use_container_width=True,
+                on_click=_set_shares_preset,
+                args=(max_shares,),
+                help=f"買付可能な最大株数（{max_shares:,}株）をセット",
+            )
+    else:
+        s_c1, s_c2 = st.columns(2)
+        half_owned = max(1, owned_shares // 2)
+        with s_c1:
+            st.button(
+                "🌗 保有の半分",
+                key=f"btn_sell_half_{code_str}",
+                disabled=is_expired or owned_shares <= 1,
+                use_container_width=True,
+                on_click=_set_shares_preset,
+                args=(half_owned,),
+            )
+        with s_c2:
+            st.button(
+                "🔥 全株売却（MAX）",
+                key=f"btn_sell_max_{code_str}",
+                disabled=is_expired or owned_shares <= 0,
+                use_container_width=True,
+                on_click=_set_shares_preset,
+                args=(owned_shares,),
+            )
+
+    shares_input = st.number_input(
+        "注文株数（1株単位で購入可能）",
+        min_value=1,
+        max_value=max(1, max_shares),
+        step=1,
+        key=shares_key,
+    )
+
+    step10_c1, step10_c2 = st.columns(2)
+    with step10_c1:
+        st.button(
+            "➖ 10株",
+            key=f"btn_minus10_{code_str}_{'buy' if is_buy else 'sell'}",
+            disabled=is_expired or max_shares <= 0 or int(shares_input) <= 1,
+            use_container_width=True,
+            on_click=_adjust_shares_delta,
+            args=(-10,),
+            help="注文株数を10株減らします",
+        )
+    with step10_c2:
+        st.button(
+            "➕ 10株",
+            key=f"btn_plus10_{code_str}_{'buy' if is_buy else 'sell'}",
+            disabled=is_expired or max_shares <= 0 or int(shares_input) >= max_shares,
+            use_container_width=True,
+            on_click=_adjust_shares_delta,
+            args=(10,),
+            help="注文株数を10株増やします",
+        )
+
+    est_total = unit_price_jpy * shares_input
+    st.metric("概算約定金額（円換算・手数料無料）", f"¥{round(est_total):,}")
+
+    memo_input = st.text_input(
+        "投資理由メモ（振り返り・提出用）",
+        placeholder="例: AI半導体の需要拡大と円安トレンドを期待",
+        key=f"order_memo_{code_str}",
+    )
+
+    btn_disabled = is_expired or (max_shares <= 0) or (shares_input > max_shares)
+    btn_label = "買い注文を確定する" if is_buy else "売り注文を確定する"
+
+    if st.button(btn_label, type="primary", disabled=btn_disabled, use_container_width=True, key=f"submit_order_{code_str}"):
+        now_str = now_jst().strftime("%Y-%m-%d %H:%M")
+        fx_note = f" [米国株 ${raw_usd_price:,.2f} / 1ドル={usdjpy_rate:.2f}円]" if res_is_us else ""
+        final_memo = (memo_input.strip() + fx_note).strip()
+
+        if is_buy:
+            if est_total > cash:
+                st.error("現金残高が不足しています。")
+            else:
+                data["cash"] = cash - est_total
+                pos = portfolio.get(code_str, {"name": disp_name, "shares": 0, "avg_price": 0.0})
+                new_shares = pos["shares"] + int(shares_input)
+                new_avg = ((pos["shares"] * pos["avg_price"]) + est_total) / new_shares
+                portfolio[code_str] = {
+                    "name": disp_name,
+                    "shares": new_shares,
+                    "avg_price": new_avg,
+                }
+                data["portfolio"] = portfolio
+                data["transactions"].append(
+                    {
+                        "datetime": now_str,
+                        "type": "購入",
+                        "code": code_str,
+                        "name": disp_name,
+                        "shares": int(shares_input),
+                        "price": round(unit_price_jpy, 1),
+                        "total": round(est_total),
+                        "memo": final_memo,
+                    }
+                )
+                save_account_data(account_id, data, sync_cloud=True)
+                st.success(f"{disp_name} を {shares_input:,}株 購入しました！")
+                st.rerun()
+        else:
+            if shares_input > owned_shares:
+                st.error("保有株数を超えています。")
+            else:
+                data["cash"] = cash + est_total
+                rem_shares = owned_shares - int(shares_input)
+                if rem_shares == 0:
+                    portfolio.pop(code_str, None)
+                else:
+                    portfolio[code_str]["shares"] = rem_shares
+                data["portfolio"] = portfolio
+                data["transactions"].append(
+                    {
+                        "datetime": now_str,
+                        "type": "売却",
+                        "code": code_str,
+                        "name": disp_name,
+                        "shares": int(shares_input),
+                        "price": round(unit_price_jpy, 1),
+                        "total": round(est_total),
+                        "memo": final_memo,
+                    }
+                )
+                save_account_data(account_id, data, sync_cloud=True)
+                st.success(f"{disp_name} を {shares_input:,}株 売却しました！")
+                st.rerun()
+
+
+@fragment_decorator
+def render_compare_tab(held_codes: tuple[str, ...], favorites: list[str]) -> None:
+    """企業比較チャートタブ（独立フラグメント化で操作を高速化）"""
+    st.subheader("🆚 2〜4社の値動き比較チャート（変化率％比較）")
+    st.caption(
+        "気になる企業を2〜4社選ぶと、基準日の株価を **0%** として「どの企業がどれだけ伸びたか（％）」を1つのグラフに重ねて比較できます。"
+    )
+
+    if "compare_selected_codes" not in st.session_state:
+        st.session_state.compare_selected_codes = ["7203", "7267"]
+
+    def _build_compare_option_label(c_code: str) -> str:
+        return f"{c_code} : {resolve_japanese_company_name(c_code)}"
+
+    st.markdown("**🔍 企業名・コードで検索して比較対象に追加（東証 約4,000社 ＆ 米国株対応）**")
+    s_col1, s_col2, s_col3 = st.columns([1.4, 1.6, 0.8], gap="small")
+    with s_col1:
+        comp_search_q = st.text_input(
+            "検索キーワード",
+            placeholder="例: サンリオ、村田製作所、ディズニー、NVDA",
+            key="compare_search_query",
+            label_visibility="collapsed",
+        ).strip()
+
+    comp_search_matches: list[tuple[str, str]] = []
+    if comp_search_q:
+        if re.fullmatch(r"[0-9A-Za-z]{4}", comp_search_q) and not is_us_stock(comp_search_q):
+            c_up = comp_search_q.upper()
+            comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
+        elif is_us_stock(comp_search_q) and comp_search_q.upper() not in {
+            "SONY", "HONDA", "CANON", "RICOH", "NIKON", "SECOM", "ASICS", "AEON", "ENEOS", "INPEX"
+        }:
+            c_up = comp_search_q.upper()
+            comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
+        else:
+            with st.spinner(f"「{comp_search_q}」で検索中..."):
+                comp_search_matches = search_japanese_stocks(comp_search_q, market_filter="ALL")
+
+    with s_col2:
+        if not comp_search_q:
+            st.caption("← 企業名の一部やコードを入力すると候補が表示されます")
+            selected_add_opt = ""
+        elif not comp_search_matches:
+            st.warning(f"「{comp_search_q}」に一致する企業が見つかりませんでした。")
+            selected_add_opt = ""
+        else:
+            match_opts = [f"{c} : {n}" for c, n in comp_search_matches]
+            selected_add_opt = st.selectbox(
+                "検索結果から選択",
+                options=match_opts,
+                key="compare_search_result_select",
+                label_visibility="collapsed",
+            )
+
+    def _add_searched_stock_to_compare(opt_str: str) -> None:
+        if not opt_str or ":" not in opt_str:
+            return
+        add_c = opt_str.split(":")[0].strip().upper()
+        cur_list = list(st.session_state.get("compare_selected_codes", []))
+        if add_c in cur_list:
+            st.toast(f"{opt_str} はすでに比較リストに入っています。", icon="ℹ️")
+            return
+        if len(cur_list) >= 4:
+            st.toast("比較できる企業は最大4社までです。先に1社外してから追加してください。", icon="⚠️")
+            return
+        cur_list.append(add_c)
+        st.session_state.compare_selected_codes = cur_list
+        st.session_state.compare_stocks_multiselect = [_build_compare_option_label(x) for x in cur_list]
+
+    with s_col3:
+        add_btn_disabled = (not selected_add_opt) or (len(st.session_state.compare_selected_codes) >= 4)
+        st.button(
+            "➕ 比較に追加",
+            key="btn_add_compare_stock",
+            disabled=add_btn_disabled,
+            use_container_width=True,
+            on_click=_add_searched_stock_to_compare,
+            args=(selected_add_opt,),
+        )
+
+    candidate_codes: list[str] = []
+    seen_cand: set[str] = set()
+    for c in (
+        list(st.session_state.compare_selected_codes)
+        + list(held_codes)
+        + favorites
+        + list(JP_STOCK_NAMES.keys())
+        + list(US_STOCK_NAMES.keys())
+    ):
+        if c not in seen_cand:
+            seen_cand.add(c)
+            candidate_codes.append(c)
+
+    candidate_options = [_build_compare_option_label(c) for c in candidate_codes]
+    current_selected_options = [
+        _build_compare_option_label(c) for c in st.session_state.compare_selected_codes
+    ]
+
+    if "compare_stocks_multiselect" not in st.session_state:
+        st.session_state.compare_stocks_multiselect = current_selected_options
+
+    def _on_compare_multiselect_change() -> None:
+        picked = st.session_state.get("compare_stocks_multiselect", [])
+        new_codes: list[str] = []
+        for item in picked:
+            c_part = item.split(":")[0].strip().upper()
+            if c_part and c_part not in new_codes:
+                new_codes.append(c_part)
+        st.session_state.compare_selected_codes = new_codes
+
+    st.multiselect(
+        "比較中の企業（2〜4社・一覧から直接検索して追加や「×」で解除もできます）",
+        options=candidate_options,
+        max_selections=4,
+        key="compare_stocks_multiselect",
+        on_change=_on_compare_multiselect_change,
+    )
+
+    compare_period_map = {
+        "1ヶ月": "1mo",
+        "3ヶ月": "3mo",
+        "6ヶ月": "6mo",
+        "1年": "1y",
+        "3年": "3y",
+    }
+    comp_period_label = st.radio(
+        "比較する期間",
+        options=list(compare_period_map.keys()),
+        index=1,
+        horizontal=True,
+        key="compare_period_radio",
+    )
+    comp_period_val = compare_period_map[comp_period_label]
+
+    target_compare_codes = list(st.session_state.compare_selected_codes)
+
+    if len(target_compare_codes) < 2:
+        st.info("比較する企業を **2社以上** 選択すると、値動き比較グラフが表示されます。")
+    else:
+        series_list: list[dict] = []
+        error_messages: list[str] = []
+
+        with st.spinner("選択された企業の株価データを取得・比較計算中..."):
+            for c_code in target_compare_codes:
+                res = fetch_stock_data(c_code, period=comp_period_val, interval="1d")
+                if not res.get("ok"):
+                    error_messages.append(res.get("error", f"{c_code} のデータ取得に失敗しました。"))
+                    continue
+                df_hist = res["df"]
+                base_close = float(df_hist["Close"].iloc[0])
+                if base_close <= 0:
+                    continue
+
+                pct_map: dict[str, float] = {}
+                for idx_dt, row_val in df_hist.iterrows():
+                    d_label = idx_dt.strftime("%Y/%m/%d")
+                    pct_map[d_label] = ((float(row_val["Close"]) / base_close) - 1.0) * 100.0
+
+                latest_close = float(df_hist["Close"].iloc[-1])
+                latest_pct = ((latest_close / base_close) - 1.0) * 100.0
+                series_list.append(
+                    {
+                        "code": res["code"],
+                        "name": res["name"],
+                        "is_us": res.get("is_us", False),
+                        "base_close": base_close,
+                        "latest_close": latest_close,
+                        "latest_pct": latest_pct,
+                        "pct_map": pct_map,
+                    }
+                )
+
+        for err_m in error_messages:
+            st.warning(err_m)
+
+        if len(series_list) >= 2:
+            comp_cols = st.columns(len(series_list))
+            for idx, item in enumerate(series_list):
+                unit_sym = "$" if item["is_us"] else "¥"
+                price_fmt = f"{unit_sym}{item['latest_close']:,.2f}" if item["is_us"] else f"{unit_sym}{item['latest_close']:,.1f}"
+                with comp_cols[idx]:
+                    st.metric(
+                        label=f"{item['name']} ({item['code']})",
+                        value=price_fmt,
+                        delta=f"{comp_period_label}比 {item['latest_pct']:+.2f}%",
+                    )
+
+            comp_fig = build_comparison_chart(series_list, comp_period_label)
+            st.plotly_chart(comp_fig, use_container_width=True, config=PLOTLY_CONFIG)
+
+
+# ==============================================================================
 # メインアプリケーション
 # ==============================================================================
 def main() -> None:
@@ -1595,7 +2035,6 @@ def main() -> None:
         st.session_state.unlocked_accounts = set()
     if "teacher_unlocked" not in st.session_state:
         st.session_state.teacher_unlocked = False
-    # 共有URLを開いた直後は「未選択（""）」からスタートし、勝手な班へのログインを防ぐ
     if "current_account_id" not in st.session_state:
         st.session_state.current_account_id = ""
 
@@ -1656,6 +2095,7 @@ def main() -> None:
             fetch_stock_data.clear()
             fetch_latest_prices_batch.clear()
             fetch_usdjpy_rate.clear()
+            invalidate_team_stats_caches()
             st.toast("最新株価・クラウド保存データを同期しました！", icon="🔄")
             st.rerun()
 
@@ -1697,7 +2137,6 @@ def main() -> None:
             if selected_acc_id != st.session_state.current_account_id:
                 st.session_state.current_account_id = selected_acc_id
                 try:
-                    # アドレスバーにはtokenを載せない（URLコピー時の誤ログイン防止）
                     if selected_acc_id:
                         st.query_params["acc"] = selected_acc_id
                     elif "acc" in st.query_params:
@@ -1720,7 +2159,6 @@ def main() -> None:
                 if pin_try == saved_pin:
                     st.session_state.unlocked_accounts.add(current_id)
                     try:
-                        # アドレスバーにはaccのみを残し、tokenは載せない
                         st.query_params["acc"] = current_id
                         if "token" in st.query_params:
                             del st.query_params["token"]
@@ -2446,8 +2884,7 @@ def main() -> None:
                 st.warning(f"「{search_query}」に一致する上場企業が見つかりませんでした。別の企業名か、証券コード／ティッカーを入力してください。")
                 stock_res = {"ok": False}
             else:
-                with st.spinner(f"銘柄 {target_code} の最新株価を取得中..."):
-                    stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
+                stock_res = fetch_stock_data(target_code, period=period_val, interval=interval_val)
 
                 if not stock_res.get("ok"):
                     st.error(stock_res.get("error", "株価を取得できませんでした。"))
@@ -2473,7 +2910,7 @@ def main() -> None:
                                 favorites.append(stock_res["code"])
                                 st.toast(f"{disp_name} をお気に入りに登録しました！", icon="⭐")
                             data["favorites"] = favorites
-                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
+                            save_account_data(current_id, data, sync_cloud=True)
                             st.rerun()
 
                     p1, p2, p3, p4 = st.columns(4)
@@ -2520,402 +2957,21 @@ def main() -> None:
                     st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG)
 
         with col_order:
-            st.subheader("2. 売買注文を出す")
-            if not stock_res.get("ok"):
-                st.info("有効な銘柄を選択すると注文パネルが表示されます。")
-            else:
-                code_str = stock_res["code"]
-                disp_name = stock_res["name"]
-                res_is_us = stock_res.get("is_us", False)
-                raw_usd_price = float(stock_res["price"])
-                unit_price_jpy = (raw_usd_price * usdjpy_rate) if res_is_us else raw_usd_price
-                owned_shares = int(portfolio.get(code_str, {}).get("shares", 0))
-
-                if res_is_us:
-                    st.info(
-                        f"**対象銘柄**: {disp_name}（{code_str} / 米国株）\n\n"
-                        f"**1株あたり円換算**: ¥{unit_price_jpy:,.1f}（${raw_usd_price:,.2f} × {usdjpy_rate:.2f}円）\n\n"
-                        f"**現在保有株数**: {owned_shares:,} 株"
-                    )
-                else:
-                    st.info(f"**対象銘柄**: {disp_name}（{code_str}）\n\n**現在保有株数**: {owned_shares:,} 株")
-
-                side = st.radio("売買区分", options=["買い注文（BUY）", "売り注文（SELL）"], horizontal=True)
-                is_buy = side.startswith("買い")
-
-                if is_buy:
-                    max_shares = int(cash // unit_price_jpy) if unit_price_jpy > 0 else 0
-                    st.caption(f"買付可能上限: **{max_shares:,} 株**（買付余力: ¥{round(cash):,}）")
-                else:
-                    max_shares = owned_shares
-                    st.caption(f"売却可能上限: **{max_shares:,} 株**")
-
-                shares_key = f"order_shares_{code_str}_{'buy' if is_buy else 'sell'}"
-                default_shares = (
-                    min(10, max(1, max_shares))
-                    if (res_is_us and max_shares > 0)
-                    else (min(100, max(1, max_shares)) if max_shares > 0 else 1)
-                )
-                if shares_key not in st.session_state:
-                    st.session_state[shares_key] = default_shares
-                else:
-                    st.session_state[shares_key] = max(1, min(max(1, max_shares), int(st.session_state[shares_key])))
-
-                def _set_shares_preset(target_val: int) -> None:
-                    st.session_state[shares_key] = max(1, min(max(1, max_shares), target_val))
-
-                def _adjust_shares_delta(delta: int) -> None:
-                    cur_val = int(st.session_state.get(shares_key, default_shares))
-                    st.session_state[shares_key] = max(1, min(max(1, max_shares), cur_val + delta))
-
-                if is_buy:
-                    b_c1, b_c2, b_c3 = st.columns(3)
-                    shares_1m = int(1_000_000 // unit_price_jpy) if unit_price_jpy > 0 else 0
-                    shares_half = int((cash * 0.5) // unit_price_jpy) if unit_price_jpy > 0 else 0
-                    with b_c1:
-                        st.button(
-                            "💵 100万円分",
-                            key=f"btn_1m_{code_str}",
-                            disabled=is_expired or max_shares <= 0 or shares_1m <= 0,
-                            use_container_width=True,
-                            on_click=_set_shares_preset,
-                            args=(shares_1m,),
-                            help=f"約100万円分（{min(max_shares, shares_1m):,}株）をセット",
-                        )
-                    with b_c2:
-                        st.button(
-                            "🌗 余力の半分",
-                            key=f"btn_half_{code_str}",
-                            disabled=is_expired or max_shares <= 0 or shares_half <= 0,
-                            use_container_width=True,
-                            on_click=_set_shares_preset,
-                            args=(shares_half,),
-                            help=f"買付余力の50%（{shares_half:,}株）をセット",
-                        )
-                    with b_c3:
-                        st.button(
-                            "🔥 MAX（全額）",
-                            key=f"btn_max_{code_str}",
-                            disabled=is_expired or max_shares <= 0,
-                            use_container_width=True,
-                            on_click=_set_shares_preset,
-                            args=(max_shares,),
-                            help=f"買付可能な最大株数（{max_shares:,}株）をセット",
-                        )
-                else:
-                    s_c1, s_c2 = st.columns(2)
-                    half_owned = max(1, owned_shares // 2)
-                    with s_c1:
-                        st.button(
-                            "🌗 保有の半分",
-                            key=f"btn_sell_half_{code_str}",
-                            disabled=is_expired or owned_shares <= 1,
-                            use_container_width=True,
-                            on_click=_set_shares_preset,
-                            args=(half_owned,),
-                        )
-                    with s_c2:
-                        st.button(
-                            "🔥 全株売却（MAX）",
-                            key=f"btn_sell_max_{code_str}",
-                            disabled=is_expired or owned_shares <= 0,
-                            use_container_width=True,
-                            on_click=_set_shares_preset,
-                            args=(owned_shares,),
-                        )
-
-                shares_input = st.number_input(
-                    "注文株数（1株単位で購入可能）",
-                    min_value=1,
-                    max_value=max(1, max_shares),
-                    step=1,
-                    key=shares_key,
-                )
-
-                step10_c1, step10_c2 = st.columns(2)
-                with step10_c1:
-                    st.button(
-                        "➖ 10株",
-                        key=f"btn_minus10_{code_str}_{'buy' if is_buy else 'sell'}",
-                        disabled=is_expired or max_shares <= 0 or int(shares_input) <= 1,
-                        use_container_width=True,
-                        on_click=_adjust_shares_delta,
-                        args=(-10,),
-                        help="注文株数を10株減らします",
-                    )
-                with step10_c2:
-                    st.button(
-                        "➕ 10株",
-                        key=f"btn_plus10_{code_str}_{'buy' if is_buy else 'sell'}",
-                        disabled=is_expired or max_shares <= 0 or int(shares_input) >= max_shares,
-                        use_container_width=True,
-                        on_click=_adjust_shares_delta,
-                        args=(10,),
-                        help="注文株数を10株増やします",
-                    )
-
-                est_total = unit_price_jpy * shares_input
-                st.metric("概算約定金額（円換算・手数料無料）", f"¥{round(est_total):,}")
-
-                memo_input = st.text_input(
-                    "投資理由メモ（振り返り・提出用）",
-                    placeholder="例: AI半導体の需要拡大と円安トレンドを期待",
-                )
-
-                btn_disabled = is_expired or (max_shares <= 0) or (shares_input > max_shares)
-                btn_label = "買い注文を確定する" if is_buy else "売り注文を確定する"
-
-                if st.button(btn_label, type="primary", disabled=btn_disabled, use_container_width=True):
-                    now_str = now_jst().strftime("%Y-%m-%d %H:%M")
-                    fx_note = f" [米国株 ${raw_usd_price:,.2f} / 1ドル={usdjpy_rate:.2f}円]" if res_is_us else ""
-                    final_memo = (memo_input.strip() + fx_note).strip()
-
-                    if is_buy:
-                        if est_total > cash:
-                            st.error("現金残高が不足しています。")
-                        else:
-                            data["cash"] = cash - est_total
-                            pos = portfolio.get(code_str, {"name": disp_name, "shares": 0, "avg_price": 0.0})
-                            new_shares = pos["shares"] + int(shares_input)
-                            new_avg = ((pos["shares"] * pos["avg_price"]) + est_total) / new_shares
-                            portfolio[code_str] = {
-                                "name": disp_name,
-                                "shares": new_shares,
-                                "avg_price": new_avg,
-                            }
-                            data["portfolio"] = portfolio
-                            data["transactions"].append(
-                                {
-                                    "datetime": now_str,
-                                    "type": "購入",
-                                    "code": code_str,
-                                    "name": disp_name,
-                                    "shares": int(shares_input),
-                                    "price": round(unit_price_jpy, 1),
-                                    "total": round(est_total),
-                                    "memo": final_memo,
-                                }
-                            )
-                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
-                            st.success(f"{disp_name} を {shares_input:,}株 購入しました！")
-                            st.rerun()
-                    else:
-                        if shares_input > owned_shares:
-                            st.error("保有株数を超えています。")
-                        else:
-                            data["cash"] = cash + est_total
-                            rem_shares = owned_shares - int(shares_input)
-                            if rem_shares == 0:
-                                portfolio.pop(code_str, None)
-                            else:
-                                portfolio[code_str]["shares"] = rem_shares
-                            data["portfolio"] = portfolio
-                            data["transactions"].append(
-                                {
-                                    "datetime": now_str,
-                                    "type": "売却",
-                                    "code": code_str,
-                                    "name": disp_name,
-                                    "shares": int(shares_input),
-                                    "price": round(unit_price_jpy, 1),
-                                    "total": round(est_total),
-                                    "memo": final_memo,
-                                }
-                            )
-                            save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
-                            st.success(f"{disp_name} を {shares_input:,}株 売却しました！")
-                            st.rerun()
+            render_order_panel(
+                stock_res=stock_res,
+                cash=cash,
+                portfolio=portfolio,
+                usdjpy_rate=usdjpy_rate,
+                is_expired=is_expired,
+                data=data,
+                account_id=current_id,
+            )
 
     # ==========================================================================
     # タブ2：企業比較チャート（2〜4社の値動き比較）
     # ==========================================================================
     with tab_compare:
-        st.subheader("🆚 2〜4社の値動き比較チャート（変化率％比較）")
-        st.caption(
-            "気になる企業を2〜4社選ぶと、基準日の株価を **0%** として「どの企業がどれだけ伸びたか（％）」を1つのグラフに重ねて比較できます。"
-        )
-
-        if "compare_selected_codes" not in st.session_state:
-            st.session_state.compare_selected_codes = ["7203", "7267"]
-
-        def _build_compare_option_label(c_code: str) -> str:
-            return f"{c_code} : {resolve_japanese_company_name(c_code)}"
-
-        st.markdown("**🔍 企業名・コードで検索して比較対象に追加（東証 約4,000社 ＆ 米国株対応）**")
-        s_col1, s_col2, s_col3 = st.columns([1.4, 1.6, 0.8], gap="small")
-        with s_col1:
-            comp_search_q = st.text_input(
-                "検索キーワード",
-                placeholder="例: サンリオ、村田製作所、ディズニー、NVDA",
-                key="compare_search_query",
-                label_visibility="collapsed",
-            ).strip()
-
-        comp_search_matches: list[tuple[str, str]] = []
-        if comp_search_q:
-            if re.fullmatch(r"[0-9A-Za-z]{4}", comp_search_q) and not is_us_stock(comp_search_q):
-                c_up = comp_search_q.upper()
-                comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
-            elif is_us_stock(comp_search_q) and comp_search_q.upper() not in {
-                "SONY", "HONDA", "CANON", "RICOH", "NIKON", "SECOM", "ASICS", "AEON", "ENEOS", "INPEX"
-            }:
-                c_up = comp_search_q.upper()
-                comp_search_matches = [(c_up, resolve_japanese_company_name(c_up))]
-            else:
-                with st.spinner(f"「{comp_search_q}」で検索中..."):
-                    comp_search_matches = search_japanese_stocks(comp_search_q, market_filter="ALL")
-
-        with s_col2:
-            if not comp_search_q:
-                st.caption("← 企業名の一部やコードを入力すると候補が表示されます")
-                selected_add_opt = ""
-            elif not comp_search_matches:
-                st.warning(f"「{comp_search_q}」に一致する企業が見つかりませんでした。")
-                selected_add_opt = ""
-            else:
-                match_opts = [f"{c} : {n}" for c, n in comp_search_matches]
-                selected_add_opt = st.selectbox(
-                    "検索結果から選択",
-                    options=match_opts,
-                    key="compare_search_result_select",
-                    label_visibility="collapsed",
-                )
-
-        def _add_searched_stock_to_compare(opt_str: str) -> None:
-            if not opt_str or ":" not in opt_str:
-                return
-            add_c = opt_str.split(":")[0].strip().upper()
-            cur_list = list(st.session_state.get("compare_selected_codes", []))
-            if add_c in cur_list:
-                st.toast(f"{opt_str} はすでに比較リストに入っています。", icon="ℹ️")
-                return
-            if len(cur_list) >= 4:
-                st.toast("比較できる企業は最大4社までです。先に1社外してから追加してください。", icon="⚠️")
-                return
-            cur_list.append(add_c)
-            st.session_state.compare_selected_codes = cur_list
-            st.session_state.compare_stocks_multiselect = [_build_compare_option_label(x) for x in cur_list]
-
-        with s_col3:
-            add_btn_disabled = (not selected_add_opt) or (len(st.session_state.compare_selected_codes) >= 4)
-            st.button(
-                "➕ 比較に追加",
-                key="btn_add_compare_stock",
-                disabled=add_btn_disabled,
-                use_container_width=True,
-                on_click=_add_searched_stock_to_compare,
-                args=(selected_add_opt,),
-            )
-
-        candidate_codes: list[str] = []
-        seen_cand: set[str] = set()
-        for c in (
-            list(st.session_state.compare_selected_codes)
-            + list(held_codes)
-            + data.get("favorites", [])
-            + list(JP_STOCK_NAMES.keys())
-            + list(US_STOCK_NAMES.keys())
-        ):
-            if c not in seen_cand:
-                seen_cand.add(c)
-                candidate_codes.append(c)
-
-        candidate_options = [_build_compare_option_label(c) for c in candidate_codes]
-        current_selected_options = [
-            _build_compare_option_label(c) for c in st.session_state.compare_selected_codes
-        ]
-
-        if "compare_stocks_multiselect" not in st.session_state:
-            st.session_state.compare_stocks_multiselect = current_selected_options
-
-        def _on_compare_multiselect_change() -> None:
-            picked = st.session_state.get("compare_stocks_multiselect", [])
-            new_codes: list[str] = []
-            for item in picked:
-                c_part = item.split(":")[0].strip().upper()
-                if c_part and c_part not in new_codes:
-                    new_codes.append(c_part)
-            st.session_state.compare_selected_codes = new_codes
-
-        st.multiselect(
-            "比較中の企業（2〜4社・一覧から直接検索して追加や「×」で解除もできます）",
-            options=candidate_options,
-            max_selections=4,
-            key="compare_stocks_multiselect",
-            on_change=_on_compare_multiselect_change,
-        )
-
-        compare_period_map = {
-            "1ヶ月": "1mo",
-            "3ヶ月": "3mo",
-            "6ヶ月": "6mo",
-            "1年": "1y",
-            "3年": "3y",
-        }
-        comp_period_label = st.radio(
-            "比較する期間",
-            options=list(compare_period_map.keys()),
-            index=1,
-            horizontal=True,
-            key="compare_period_radio",
-        )
-        comp_period_val = compare_period_map[comp_period_label]
-
-        target_compare_codes = list(st.session_state.compare_selected_codes)
-
-        if len(target_compare_codes) < 2:
-            st.info("比較する企業を **2社以上** 選択すると、値動き比較グラフが表示されます。")
-        else:
-            series_list: list[dict] = []
-            error_messages: list[str] = []
-
-            with st.spinner("選択された企業の株価データを取得・比較計算中..."):
-                for c_code in target_compare_codes:
-                    res = fetch_stock_data(c_code, period=comp_period_val, interval="1d")
-                    if not res.get("ok"):
-                        error_messages.append(res.get("error", f"{c_code} のデータ取得に失敗しました。"))
-                        continue
-                    df_hist = res["df"]
-                    base_close = float(df_hist["Close"].iloc[0])
-                    if base_close <= 0:
-                        continue
-
-                    pct_map: dict[str, float] = {}
-                    for idx_dt, row_val in df_hist.iterrows():
-                        d_label = idx_dt.strftime("%Y/%m/%d")
-                        pct_map[d_label] = ((float(row_val["Close"]) / base_close) - 1.0) * 100.0
-
-                    latest_close = float(df_hist["Close"].iloc[-1])
-                    latest_pct = ((latest_close / base_close) - 1.0) * 100.0
-                    series_list.append(
-                        {
-                            "code": res["code"],
-                            "name": res["name"],
-                            "is_us": res.get("is_us", False),
-                            "base_close": base_close,
-                            "latest_close": latest_close,
-                            "latest_pct": latest_pct,
-                            "pct_map": pct_map,
-                        }
-                    )
-
-            for err_m in error_messages:
-                st.warning(err_m)
-
-            if len(series_list) >= 2:
-                comp_cols = st.columns(len(series_list))
-                for idx, item in enumerate(series_list):
-                    unit_sym = "$" if item["is_us"] else "¥"
-                    price_fmt = f"{unit_sym}{item['latest_close']:,.2f}" if item["is_us"] else f"{unit_sym}{item['latest_close']:,.1f}"
-                    with comp_cols[idx]:
-                        st.metric(
-                            label=f"{item['name']} ({item['code']})",
-                            value=price_fmt,
-                            delta=f"{comp_period_label}比 {item['latest_pct']:+.2f}%",
-                        )
-
-                comp_fig = build_comparison_chart(series_list, comp_period_label)
-                st.plotly_chart(comp_fig, use_container_width=True, config=PLOTLY_CONFIG)
+        render_compare_tab(held_codes=held_codes, favorites=data.get("favorites", []))
 
     # ==========================================================================
     # タブ3：ポートフォリオ・資産推移
@@ -3151,7 +3207,7 @@ def main() -> None:
                             "memo": quick_sell_memo.strip(),
                         }
                     )
-                    save_account_data(st.session_state.current_account_id, data, sync_cloud=True)
+                    save_account_data(current_id, data, sync_cloud=True)
                     st.success(f"{sell_info['name']} を {quick_sell_shares:,}株 売却しました！")
                     st.rerun()
 
@@ -3186,7 +3242,7 @@ def main() -> None:
         st.download_button(
             label="📥 提出用CSVをダウンロード",
             data=csv_bytes,
-            file_name=f"投資シミュレーション提出_{st.session_state.current_account_id}_{today_jst().isoformat()}.csv",
+            file_name=f"投資シミュレーション提出_{current_id}_{today_jst().isoformat()}.csv",
             mime="text/csv",
             type="primary",
         )
