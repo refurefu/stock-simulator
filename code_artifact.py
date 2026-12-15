@@ -595,17 +595,43 @@ def delete_account_data(account_id: str) -> None:
     delete_account_from_cloud(account_id)
 
 
+def normalize_team_name(name: str) -> str:
+    """比較用にチーム名を正規化する（空白・記号ゆれ除去・小文字化）"""
+    return re.sub(r"[\s　_]+", "", name.strip()).lower()
+
+
+def is_duplicate_team_name(candidate_name: str, exclude_account_id: str = "") -> bool:
+    """既存の班とチーム名（またはID）が重複しているかチェックする（クラウド最新状態も反映）"""
+    if get_cloud_sync_url():
+        sync_all_from_cloud(force=True)
+
+    cand_id = sanitize_account_id(candidate_name)
+    cand_norm = normalize_team_name(candidate_name)
+
+    for acc_id in list_existing_accounts():
+        if exclude_account_id and acc_id == exclude_account_id:
+            continue
+        if acc_id.lower() == cand_id.lower():
+            return True
+        acc_data = load_account_data(acc_id)
+        existing_disp = str(acc_data.get("display_name", acc_id))
+        if existing_disp.strip() == candidate_name.strip():
+            return True
+        if cand_norm and normalize_team_name(existing_disp) == cand_norm:
+            return True
+    return False
+
+
 def rename_account(old_id: str, new_display_name: str) -> tuple[bool, str, str]:
     """班のチーム名を変更し、必要に応じてファイルIDとクラウドデータも安全に移行する"""
     clean_display = new_display_name.strip()
     if not clean_display:
         return False, old_id, "新しいチーム名を入力してください。"
 
-    new_id = sanitize_account_id(clean_display)
-    existing = list_existing_accounts()
-    if new_id != old_id and new_id in existing:
-        return False, old_id, f"「{clean_display}」はすでに他の班で使用されています。"
+    if is_duplicate_team_name(clean_display, exclude_account_id=old_id):
+        return False, old_id, f"「{clean_display}」はすでに他の班で使用されているため変更できません。"
 
+    new_id = sanitize_account_id(clean_display)
     acc_data = load_account_data(old_id)
     acc_data["display_name"] = clean_display
     save_account_data(new_id, acc_data, sync_cloud=True)
@@ -1777,23 +1803,22 @@ def main() -> None:
                     st.error("クラス・班名を入力してください。")
                 elif not re.fullmatch(r"\d{4}", clean_pin):
                     st.error("他の班への誤ログインを防ぐため、暗証番号は数字4桁で必ず入力してください。")
+                elif is_duplicate_team_name(clean_new_name):
+                    st.error(f"「{clean_new_name}」はすでに使われているチーム名です。別の名前を入力してください。")
                 else:
                     new_id = sanitize_account_id(clean_new_name)
-                    if new_id in list_existing_accounts():
-                        st.error("同じ名前の班がすでに存在します。")
-                    else:
-                        new_data = create_default_account_data(clean_new_name, pin=clean_pin)
-                        save_account_data(new_id, new_data, sync_cloud=True)
-                        st.session_state.current_account_id = new_id
-                        st.session_state.unlocked_accounts.add(new_id)
-                        try:
-                            st.query_params["acc"] = new_id
-                            if "token" in st.query_params:
-                                del st.query_params["token"]
-                        except Exception:
-                            pass
-                        st.success(f"「{clean_new_name}」を作成しました！")
-                        st.rerun()
+                    new_data = create_default_account_data(clean_new_name, pin=clean_pin)
+                    save_account_data(new_id, new_data, sync_cloud=True)
+                    st.session_state.current_account_id = new_id
+                    st.session_state.unlocked_accounts.add(new_id)
+                    try:
+                        st.query_params["acc"] = new_id
+                        if "token" in st.query_params:
+                            del st.query_params["token"]
+                    except Exception:
+                        pass
+                    st.success(f"「{clean_new_name}」を作成しました！")
+                    st.rerun()
 
         if data and is_unlocked:
             with st.expander("💾 手動バックアップ・復元 (JSON)"):
@@ -2121,22 +2146,21 @@ def main() -> None:
                         st.error("クラス・班名を入力してください。")
                     elif not re.fullmatch(r"\d{4}", c_pin):
                         st.error("暗証番号は数字4桁で入力してください。")
+                    elif is_duplicate_team_name(c_name):
+                        st.error(f"「{c_name}」はすでに使われているチーム名です。自分の班なら左側のログインから選択し、新しく作る場合は別の名前を入力してください。")
                     else:
                         n_id = sanitize_account_id(c_name)
-                        if n_id in list_existing_accounts():
-                            st.error("同じ名前の班がすでに存在します。左側のログインから選んでください。")
-                        else:
-                            n_data = create_default_account_data(c_name, pin=c_pin)
-                            save_account_data(n_id, n_data, sync_cloud=True)
-                            st.session_state.current_account_id = n_id
-                            st.session_state.unlocked_accounts.add(n_id)
-                            try:
-                                st.query_params["acc"] = n_id
-                                if "token" in st.query_params:
-                                    del st.query_params["token"]
-                            except Exception:
-                                pass
-                            st.rerun()
+                        n_data = create_default_account_data(c_name, pin=c_pin)
+                        save_account_data(n_id, n_data, sync_cloud=True)
+                        st.session_state.current_account_id = n_id
+                        st.session_state.unlocked_accounts.add(n_id)
+                        try:
+                            st.query_params["acc"] = n_id
+                            if "token" in st.query_params:
+                                del st.query_params["token"]
+                        except Exception:
+                            pass
+                        st.rerun()
 
         st.divider()
         render_ranking_section(current_display_name="")
